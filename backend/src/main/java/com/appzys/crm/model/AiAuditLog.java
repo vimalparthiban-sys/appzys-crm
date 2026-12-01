@@ -37,6 +37,22 @@ public class AiAuditLog {
     @Column(name = "ip_address", length = 45)
     private String ipAddress;
 
+    @Column(name = "member_id", length = 32)
+    private String memberId;
+
+    @Column(name = "member_name", length = 64)
+    private String memberName;
+
+    @Column(name = "client_type", length = 32)
+    private String clientType;
+
+    @Column(name = "token_id", length = 64)
+    private String tokenId;
+
+    @Column(name = "outcome", nullable = false, length = 32)
+    @Builder.Default
+    private String outcome = "SUCCESS";
+
     @CreationTimestamp
     @Column(name = "created_at", updatable = false)
     private LocalDateTime createdAt;

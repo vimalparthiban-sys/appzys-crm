@@ -263,3 +263,62 @@ export const CRM_API = {
     return res.data;
   },
 };
+
+const adminAxios = axios.create({
+  baseURL: apiBase,
+  headers: { 'Content-Type': 'application/json' },
+  timeout: 15000,
+});
+
+export const ADMIN_API = {
+  listEmployees: async (masterAdminKey) => {
+    const res = await adminAxios.get('/admin/employees', {
+      headers: { Authorization: `Bearer ${masterAdminKey}` },
+    });
+    return res.data;
+  },
+
+  listEmployeeAiTokens: async (masterAdminKey, memberId) => {
+    const res = await adminAxios.get(`/admin/employees/${memberId}/ai-tokens`, {
+      headers: { Authorization: `Bearer ${masterAdminKey}` },
+    });
+    return res.data;
+  },
+
+  generateEmployeeAiToken: async (masterAdminKey, memberId, payload) => {
+    const res = await adminAxios.post(`/admin/employees/${memberId}/ai-tokens`, payload, {
+      headers: { Authorization: `Bearer ${masterAdminKey}` },
+    });
+    return res.data;
+  },
+
+  revokeAiToken: async (masterAdminKey, tokenId) => {
+    const res = await adminAxios.post(`/admin/ai-tokens/${tokenId}/revoke`, {}, {
+      headers: { Authorization: `Bearer ${masterAdminKey}` },
+    });
+    return res.data;
+  },
+
+  revokeAllEmployeeAiTokens: async (masterAdminKey, memberId) => {
+    const res = await adminAxios.post(`/admin/employees/${memberId}/ai-tokens/revoke-all`, {}, {
+      headers: { Authorization: `Bearer ${masterAdminKey}` },
+    });
+    return res.data;
+  },
+
+  getAiAuditLogs: async (masterAdminKey, memberId = '') => {
+    const params = memberId ? { memberId } : {};
+    const res = await adminAxios.get('/admin/ai-audit-logs', {
+      params,
+      headers: { Authorization: `Bearer ${masterAdminKey}` },
+    });
+    return res.data;
+  },
+};
+
+export const getBackendOrigin = () => {
+  if (import.meta.env.VITE_API_BASE_URL) {
+    return import.meta.env.VITE_API_BASE_URL.replace(/\/$/, '');
+  }
+  return import.meta.env.PROD ? 'https://appzys-crm-backend.onrender.com' : 'http://localhost:8080';
+};

@@ -10,4 +10,5 @@ import java.util.List;
 public interface AiAuditLogRepository extends JpaRepository<AiAuditLog, Long> {
     List<AiAuditLog> findTop50ByOrderByCreatedAtDesc();
     List<AiAuditLog> findByAgentIdOrderByCreatedAtDesc(String agentId);
+    List<AiAuditLog> findTop50ByMemberIdOrderByCreatedAtDesc(String memberId);
 }

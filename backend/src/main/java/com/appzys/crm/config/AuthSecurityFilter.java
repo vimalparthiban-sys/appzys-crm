@@ -62,13 +62,41 @@ public class AuthSecurityFilter extends OncePerRequestFilter {
 
         // 4. Dedicated AI endpoints isolation (/api/ai/**)
         if (path.startsWith("/api/ai/")) {
-            Optional<String> agentOpt = authSessionService.validateAiToken(token);
-            if (agentOpt.isEmpty()) {
-                rejectUnauthorized(request, response, "Invalid or unauthorized AI integration credentials.");
+            Optional<AuthSessionService.AiPrincipal> empAiOpt = authSessionService.validateEmployeeAiToken(token);
+            if (empAiOpt.isPresent()) {
+                AuthSessionService.AiPrincipal principal = empAiOpt.get();
+                if (!authSessionService.checkAiRateLimit(principal.tokenId())) {
+                    rejectRateLimited(request, response, authSessionService.getAiRateLimitRetryAfterSeconds(principal.tokenId()));
+                    return;
+                }
+                request.setAttribute("crm_member_id", principal.memberId());
+                request.setAttribute("crm_member_name", principal.memberName());
+                request.setAttribute("authenticated_ai_agent", principal.clientType());
+                request.setAttribute("authenticated_ai_token_id", principal.tokenId());
+                request.setAttribute("authenticated_ai_scopes", principal.scopes());
+                filterChain.doFilter(request, response);
                 return;
             }
-            // Bind validated agent identity to request
-            request.setAttribute("authenticated_ai_agent", agentOpt.get());
+
+            Optional<String> agentOpt = authSessionService.validateAiToken(token);
+            if (agentOpt.isEmpty()) {
+                rejectUnauthorized(request, response, "Invalid, expired, or revoked AI integration credentials.");
+                return;
+            }
+            // Legacy global keys are restricted strictly to non-CRUD health checks; never mapped to an employee
+            if (!("GET".equalsIgnoreCase(request.getMethod()) && "/api/ai/health".equalsIgnoreCase(path))) {
+                setCorsHeaders(request, response);
+                response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+                response.setContentType("application/json;charset=UTF-8");
+                response.getWriter().write("{\"error\":\"Forbidden\",\"message\":\"Legacy global AI keys cannot access employee-scoped CRM CRUD. Use a per-employee AI token.\"}");
+                return;
+            }
+            String legacyAgent = agentOpt.get();
+            if (!authSessionService.checkAiRateLimit(legacyAgent)) {
+                rejectRateLimited(request, response, authSessionService.getAiRateLimitRetryAfterSeconds(legacyAgent));
+                return;
+            }
+            request.setAttribute("authenticated_ai_agent", legacyAgent);
             filterChain.doFilter(request, response);
             return;
         }
@@ -85,7 +113,8 @@ public class AuthSecurityFilter extends OncePerRequestFilter {
 
         // 6. Core Team CRM endpoints (/api/companies, /api/dashboard, /api/reports, etc.)
         // AI credentials CANNOT access human endpoints
-        if (authSessionService.validateAiToken(token).isPresent()) {
+        if (authSessionService.validateEmployeeAiToken(token).isPresent()
+                || authSessionService.validateAiToken(token).isPresent()) {
             setCorsHeaders(request, response);
             response.setStatus(HttpServletResponse.SC_FORBIDDEN);
             response.setContentType("application/json;charset=UTF-8");
@@ -146,6 +175,17 @@ public class AuthSecurityFilter extends OncePerRequestFilter {
         response.getWriter().write(String.format(
                 "{\"authenticated\":false,\"error\":\"Unauthorized\",\"message\":\"%s\"}",
                 message.replace("\"", "\\\"")
+        ));
+    }
+
+    private void rejectRateLimited(HttpServletRequest request, HttpServletResponse response, long retryAfterSeconds) throws IOException {
+        setCorsHeaders(request, response);
+        response.setStatus(429);
+        response.setHeader("Retry-After", String.valueOf(retryAfterSeconds));
+        response.setContentType("application/json;charset=UTF-8");
+        response.getWriter().write(String.format(
+                "{\"error\":\"Too Many Requests\",\"message\":\"AI rate limit exceeded. Retry after %d seconds.\",\"retryAfterSeconds\":%d}",
+                retryAfterSeconds, retryAfterSeconds
         ));
     }
 }

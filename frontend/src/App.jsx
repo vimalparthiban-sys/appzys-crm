@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Routes, Route, useNavigate } from 'react-router-dom';
+import { Routes, Route, useNavigate, useLocation } from 'react-router-dom';
 import Sidebar from './components/Sidebar';
 import Header from './components/Header';
 import BottomNav from './components/BottomNav';
@@ -13,11 +13,14 @@ import CompanyDetailPage from './pages/CompanyDetailPage';
 import FollowUpsPage from './pages/FollowUpsPage';
 import ReportsPage from './pages/ReportsPage';
 import SettingsPage from './pages/SettingsPage';
+import AdminAiIntegrationsPage from './pages/AdminAiIntegrationsPage';
+import EmployeeAiIntegrationPage from './pages/EmployeeAiIntegrationPage';
 
 import { CRM_API, CRM_CACHE, getAuthToken } from './services/api';
 
 export default function App() {
   const navigate = useNavigate();
+  const location = useLocation();
   const [isAuthenticated, setIsAuthenticated] = useState(() => !!getAuthToken());
   const [isAddLeadOpen, setIsAddLeadOpen] = useState(false);
   const [dashboardData, setDashboardData] = useState(() => CRM_CACHE.get('/dashboard/overview')?.data || null);
@@ -108,21 +111,28 @@ export default function App() {
     loadDashboardData();
   };
 
+  // Master-admin AI integration portal uses its own in-memory Master Admin Key gate
+  if (location.pathname === '/admin/ai-integrations') {
+    return <AdminAiIntegrationsPage />;
+  }
+
+  if (!isAuthenticated) {
+    return (
+      <div className="flex h-screen w-screen overflow-hidden bg-crm-bg text-crm-dark">
+        {inviteCode ? (
+          <DeviceActivationModal
+            inviteCode={inviteCode}
+            onActivationSuccess={handleActivationSuccess}
+          />
+        ) : (
+          <AccessRestrictedScreen />
+        )}
+      </div>
+    );
+  }
+
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-crm-bg text-crm-dark">
-      {/* 1. If an invitation code is present in URL, prompt for 6-digit PIN */}
-      {inviteCode && !isAuthenticated && (
-        <DeviceActivationModal
-          inviteCode={inviteCode}
-          onActivationSuccess={handleActivationSuccess}
-        />
-      )}
-
-      {/* 2. If no invitation code and not authenticated, show static Access Restricted screen */}
-      {!inviteCode && !isAuthenticated && (
-        <AccessRestrictedScreen />
-      )}
-
       {/* Desktop Left Sidebar (hidden on mobile) */}
       <Sidebar />
 
@@ -156,6 +166,7 @@ export default function App() {
             <Route path="/follow-ups" element={<FollowUpsPage />} />
             <Route path="/reports" element={<ReportsPage />} />
             <Route path="/settings" element={<SettingsPage />} />
+            <Route path="/ai-integration/:memberId" element={<EmployeeAiIntegrationPage />} />
           </Routes>
         </main>
 

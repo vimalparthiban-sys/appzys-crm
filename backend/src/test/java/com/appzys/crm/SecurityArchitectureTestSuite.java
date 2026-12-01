@@ -2,14 +2,19 @@ package com.appzys.crm;
 
 import com.appzys.crm.config.AuthSecurityFilter;
 import com.appzys.crm.config.WebCorsConfig;
+import com.appzys.crm.controller.AiIntegrationController;
+import com.appzys.crm.controller.AiMcpController;
+import com.appzys.crm.dto.AddPersonActivityRequest;
 import com.appzys.crm.dto.DuplicateCheckResponse;
 import com.appzys.crm.dto.InviteExchangeRequest;
 import com.appzys.crm.dto.InviteExchangeResponse;
 import com.appzys.crm.model.*;
+import com.appzys.crm.repository.AiTokenRepository;
 import com.appzys.crm.repository.AuthInviteRepository;
 import com.appzys.crm.repository.EmployeeRepository;
 import com.appzys.crm.repository.MemberSessionRepository;
 import com.appzys.crm.service.AuthSessionService;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.ServletRequest;
@@ -44,6 +49,7 @@ public class SecurityArchitectureTestSuite {
     private InMemoryEmployeeRepository employeeRepository;
     private InMemoryAuthInviteRepository inviteRepository;
     private InMemoryMemberSessionRepository sessionRepository;
+    private InMemoryAiTokenRepository aiTokenRepository;
 
     private final String authSecret = "test-secret-key-for-development-must-be-32-chars-long";
     private final String aiAntigravityKey = "test-antigravity-secret-key-32-chars-minimum";
@@ -55,14 +61,15 @@ public class SecurityArchitectureTestSuite {
         employeeRepository = new InMemoryEmployeeRepository();
         inviteRepository = new InMemoryAuthInviteRepository();
         sessionRepository = new InMemoryMemberSessionRepository();
+        aiTokenRepository = new InMemoryAiTokenRepository();
 
         // Seed 4 initial company employees (ACTIVE)
         employeeRepository.save(Employee.builder().memberId("emp1").memberName("Vimal P").status("ACTIVE").build());
-        employeeRepository.save(Employee.builder().memberId("emp2").memberName("Employee 2").status("ACTIVE").build());
+        employeeRepository.save(Employee.builder().memberId("emp2").memberName("Madhan").status("ACTIVE").build());
         employeeRepository.save(Employee.builder().memberId("emp3").memberName("Employee 3").status("ACTIVE").build());
         employeeRepository.save(Employee.builder().memberId("emp4").memberName("Employee 4").status("ACTIVE").build());
 
-        authSessionService = new AuthSessionService(inviteRepository, sessionRepository, employeeRepository);
+        authSessionService = new AuthSessionService(inviteRepository, sessionRepository, employeeRepository, aiTokenRepository);
         authSessionService.setAuthSecret(authSecret);
         authSessionService.setAiAntigravityKey(aiAntigravityKey);
         authSessionService.setAiChatgptKey(aiChatgptKey);
@@ -953,6 +960,322 @@ public class SecurityArchitectureTestSuite {
     }
 
     // =========================================================================
+    // TEST 32: Per-Employee AI Tokens (ChatGPT & Antigravity) Bind to emp2
+    // =========================================================================
+    @Test
+    @DisplayName("Test 32: Separate emp2 ChatGPT and Antigravity tokens bind crm_member_id=emp2 and hash in DB")
+    public void test32_EmployeeAiTokensBindEmp2AndHashInDb() throws ServletException, IOException {
+        AuthSessionService.AiTokenCreationResult chatgpt =
+                authSessionService.generateAiToken("emp2", "CHATGPT", "Madhan ChatGPT", null);
+        AuthSessionService.AiTokenCreationResult antigravity =
+                authSessionService.generateAiToken("emp2", "ANTIGRAVITY", "Madhan Antigravity", null);
+
+        assertNotEquals(chatgpt.rawToken(), antigravity.rawToken());
+        assertTrue(chatgpt.rawToken().startsWith("appzys_ai_"));
+        assertTrue(antigravity.rawToken().startsWith("appzys_ai_"));
+
+        // Verify raw token is NEVER stored in DB (only SHA-256 hash)
+        AiToken storedChatGpt = aiTokenRepository.findByTokenId(chatgpt.tokenId()).orElseThrow();
+        assertNotEquals(chatgpt.rawToken(), storedChatGpt.getTokenHash());
+        assertEquals(authSessionService.sha256(chatgpt.rawToken()), storedChatGpt.getTokenHash());
+
+        // ChatGPT token accesses /api/ai/dashboard/overview
+        MockHttpServletRequest cgReq = new MockHttpServletRequest("GET", "/api/ai/dashboard/overview");
+        cgReq.addHeader("Authorization", "Bearer " + chatgpt.rawToken());
+        MockHttpServletResponse cgResp = new MockHttpServletResponse();
+        TestFilterChain cgChain = new TestFilterChain();
+        authSecurityFilter.doFilter(cgReq, cgResp, cgChain);
+
+        assertTrue(cgChain.isExecuted());
+        assertEquals("emp2", cgReq.getAttribute("crm_member_id"));
+        assertEquals("Madhan", cgReq.getAttribute("crm_member_name"));
+        assertEquals("CHATGPT", cgReq.getAttribute("authenticated_ai_agent"));
+        assertEquals(chatgpt.tokenId(), cgReq.getAttribute("authenticated_ai_token_id"));
+
+        // Antigravity token accesses /api/ai/companies/search
+        MockHttpServletRequest agReq = new MockHttpServletRequest("GET", "/api/ai/companies/search");
+        agReq.addHeader("Authorization", "Bearer " + antigravity.rawToken());
+        MockHttpServletResponse agResp = new MockHttpServletResponse();
+        TestFilterChain agChain = new TestFilterChain();
+        authSecurityFilter.doFilter(agReq, agResp, agChain);
+
+        assertTrue(agChain.isExecuted());
+        assertEquals("emp2", agReq.getAttribute("crm_member_id"));
+        assertEquals("ANTIGRAVITY", agReq.getAttribute("authenticated_ai_agent"));
+        assertEquals(antigravity.tokenId(), agReq.getAttribute("authenticated_ai_token_id"));
+    }
+
+    // =========================================================================
+    // TEST 33: Single AI Token Revocation & Employee-Wide Cascade Revocation
+    // =========================================================================
+    @Test
+    @DisplayName("Test 33: Revoking ChatGPT token leaves Antigravity active; revoking emp2 invalidates both")
+    public void test33_SingleAndEmployeeCascadeAiRevocation() throws ServletException, IOException {
+        var chatgpt = authSessionService.generateAiToken("emp2", "CHATGPT", "Madhan ChatGPT", null);
+        var antigravity = authSessionService.generateAiToken("emp2", "ANTIGRAVITY", "Madhan Antigravity", null);
+
+        // Revoke ONLY ChatGPT token
+        assertTrue(authSessionService.revokeAiToken(chatgpt.tokenId()));
+
+        MockHttpServletRequest cgReq = new MockHttpServletRequest("GET", "/api/ai/dashboard/overview");
+        cgReq.addHeader("Authorization", "Bearer " + chatgpt.rawToken());
+        MockHttpServletResponse cgResp = new MockHttpServletResponse();
+        TestFilterChain cgChain = new TestFilterChain();
+        authSecurityFilter.doFilter(cgReq, cgResp, cgChain);
+        assertEquals(401, cgResp.getStatus(), "Revoked ChatGPT token must return 401");
+        assertFalse(cgChain.isExecuted());
+
+        // Antigravity token must still work
+        MockHttpServletRequest agReq = new MockHttpServletRequest("GET", "/api/ai/dashboard/overview");
+        agReq.addHeader("Authorization", "Bearer " + antigravity.rawToken());
+        MockHttpServletResponse agResp = new MockHttpServletResponse();
+        TestFilterChain agChain = new TestFilterChain();
+        authSecurityFilter.doFilter(agReq, agResp, agChain);
+        assertTrue(agChain.isExecuted(), "Unrevoked Antigravity token must remain active");
+
+        // Now revoke emp2 globally -> invalidates Antigravity token immediately
+        authSessionService.revokeEmployee("emp2");
+        MockHttpServletRequest agReq2 = new MockHttpServletRequest("GET", "/api/ai/dashboard/overview");
+        agReq2.addHeader("Authorization", "Bearer " + antigravity.rawToken());
+        MockHttpServletResponse agResp2 = new MockHttpServletResponse();
+        TestFilterChain agChain2 = new TestFilterChain();
+        authSecurityFilter.doFilter(agReq2, agResp2, agChain2);
+        assertEquals(401, agResp2.getStatus(), "Revoking emp2 must immediately invalidate all AI tokens");
+        assertFalse(agChain2.isExecuted());
+    }
+
+    // =========================================================================
+    // TEST 34: Employee AI Token Blocked From Human & Admin Routes
+    // =========================================================================
+    @Test
+    @DisplayName("Test 34: Employee AI token cannot access /api/admin/** (401) or human /api/** (403)")
+    public void test34_EmployeeAiTokenRouteIsolation() throws ServletException, IOException {
+        var chatgpt = authSessionService.generateAiToken("emp2", "CHATGPT", "Madhan ChatGPT", null);
+
+        MockHttpServletRequest adminReq = new MockHttpServletRequest("GET", "/api/admin/employees/emp2/ai-tokens");
+        adminReq.addHeader("Authorization", "Bearer " + chatgpt.rawToken());
+        MockHttpServletResponse adminResp = new MockHttpServletResponse();
+        authSecurityFilter.doFilter(adminReq, adminResp, new TestFilterChain());
+        assertEquals(401, adminResp.getStatus(), "AI token must be rejected from /api/admin/**");
+
+        MockHttpServletRequest humanReq = new MockHttpServletRequest("DELETE", "/api/companies/1");
+        humanReq.addHeader("Authorization", "Bearer " + chatgpt.rawToken());
+        MockHttpServletResponse humanResp = new MockHttpServletResponse();
+        authSecurityFilter.doFilter(humanReq, humanResp, new TestFilterChain());
+        assertEquals(403, humanResp.getStatus(), "AI token must receive 403 Forbidden on human CRM routes");
+    }
+
+    // =========================================================================
+    // TEST 35: Per-Token AI Rate Limiting Returns 429 Too Many Requests
+    // =========================================================================
+    @Test
+    @DisplayName("Test 35: Per-token AI rate limit returns 429 Too Many Requests with Retry-After")
+    public void test35_AiRateLimitingReturns429() throws ServletException, IOException {
+        authSessionService.setAiRateLimitPerMinute(2);
+        var chatgpt = authSessionService.generateAiToken("emp2", "CHATGPT", "Madhan ChatGPT", null);
+
+        for (int i = 0; i < 2; i++) {
+            MockHttpServletRequest req = new MockHttpServletRequest("GET", "/api/ai/dashboard/overview");
+            req.addHeader("Authorization", "Bearer " + chatgpt.rawToken());
+            MockHttpServletResponse resp = new MockHttpServletResponse();
+            TestFilterChain chain = new TestFilterChain();
+            authSecurityFilter.doFilter(req, resp, chain);
+            assertTrue(chain.isExecuted());
+        }
+
+        // 3rd request within same minute must be rate-limited (429)
+        MockHttpServletRequest blockedReq = new MockHttpServletRequest("GET", "/api/ai/dashboard/overview");
+        blockedReq.addHeader("Authorization", "Bearer " + chatgpt.rawToken());
+        MockHttpServletResponse blockedResp = new MockHttpServletResponse();
+        TestFilterChain blockedChain = new TestFilterChain();
+        authSecurityFilter.doFilter(blockedReq, blockedResp, blockedChain);
+
+        assertEquals(429, blockedResp.getStatus(), "Exceeding per-token limit must return 429");
+        assertNotNull(blockedResp.getHeader("Retry-After"));
+        assertFalse(blockedChain.isExecuted());
+    }
+
+    // =========================================================================
+    // TEST 36: Zero AI DELETE Routes & Raw Token Never Logged
+    // =========================================================================
+    @Test
+    @DisplayName("Test 36: AiIntegrationController exposes zero DELETE endpoints and logs never contain raw AI tokens")
+    public void test36_NoAiDeleteRoutesAndNoRawTokenInLogs() {
+        for (Method m : AiIntegrationController.class.getDeclaredMethods()) {
+            assertNull(m.getAnnotation(DeleteMapping.class),
+                    "AiIntegrationController must NOT expose any @DeleteMapping: " + m.getName());
+        }
+
+        PrintStream origOut = System.out;
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        System.setOut(new PrintStream(baos));
+        try {
+            var res = authSessionService.generateAiToken("emp2", "CHATGPT", "Madhan ChatGPT", null);
+            authSessionService.validateEmployeeAiToken(res.rawToken());
+            String output = baos.toString();
+            assertFalse(output.contains(res.rawToken()), "Raw AI token must NEVER appear in logs");
+        } finally {
+            System.setOut(origOut);
+        }
+    }
+
+    // =========================================================================
+    // TEST 37: Legacy Global AI Keys Restricted to Non-CRUD Health Only
+    // =========================================================================
+    @Test
+    @DisplayName("Test 37: Legacy global AI keys cannot access employee-scoped CRUD or /api/ai/mcp")
+    public void test37_LegacyGlobalKeysRestrictedToNonCrudHealth() throws ServletException, IOException {
+        // Allowed on GET /api/ai/health
+        MockHttpServletRequest healthReq = new MockHttpServletRequest("GET", "/api/ai/health");
+        healthReq.addHeader("Authorization", "Bearer " + aiChatgptKey);
+        MockHttpServletResponse healthResp = new MockHttpServletResponse();
+        TestFilterChain healthChain = new TestFilterChain();
+        authSecurityFilter.doFilter(healthReq, healthResp, healthChain);
+        assertTrue(healthChain.isExecuted(), "Legacy key may check /api/ai/health");
+        assertNull(healthReq.getAttribute("crm_member_id"), "Legacy key must NEVER bind crm_member_id");
+
+        // Blocked (403) on employee-scoped CRUD and /api/ai/mcp
+        for (String path : List.of("/api/ai/dashboard/overview", "/api/ai/companies", "/api/ai/mcp")) {
+            MockHttpServletRequest crudReq = new MockHttpServletRequest("POST", path);
+            if (path.endsWith("overview")) crudReq.setMethod("GET");
+            crudReq.addHeader("Authorization", "Bearer " + aiChatgptKey);
+            MockHttpServletResponse crudResp = new MockHttpServletResponse();
+            TestFilterChain crudChain = new TestFilterChain();
+            authSecurityFilter.doFilter(crudReq, crudResp, crudChain);
+            assertEquals(403, crudResp.getStatus(), "Legacy key must receive 403 Forbidden on " + path);
+            assertFalse(crudChain.isExecuted());
+        }
+
+        // Disabled via CRM_AI_LEGACY_KEYS_ENABLED=false -> 401
+        authSessionService.setLegacyAiKeysEnabled(false);
+        MockHttpServletRequest disabledReq = new MockHttpServletRequest("GET", "/api/ai/health");
+        disabledReq.addHeader("Authorization", "Bearer " + aiChatgptKey);
+        MockHttpServletResponse disabledResp = new MockHttpServletResponse();
+        authSecurityFilter.doFilter(disabledReq, disabledResp, new TestFilterChain());
+        assertEquals(401, disabledResp.getStatus(), "Disabled legacy key must receive 401");
+    }
+
+    // =========================================================================
+    // TEST 38: Contact Activity DTO & Remote MCP Schema Consistency
+    // =========================================================================
+    @Test
+    @DisplayName("Test 38: AddPersonActivityRequest & Remote MCP log_contact_activity schema match exactly")
+    public void test38_ContactActivitySchemaAndRemoteMcpTools() {
+        // Verify AddPersonActivityRequest fields (no title/outcome)
+        Set<String> dtoFields = new HashSet<>();
+        for (var f : AddPersonActivityRequest.class.getDeclaredFields()) {
+            dtoFields.add(f.getName());
+        }
+        assertTrue(dtoFields.containsAll(Set.of("activityType", "platform", "activityDate", "description")));
+        assertFalse(dtoFields.contains("title"), "AddPersonActivityRequest must not have title");
+        assertFalse(dtoFields.contains("outcome"), "AddPersonActivityRequest must not have outcome");
+
+        // Verify AiMcpController approved tools & log_contact_activity schema
+        AiMcpController mcp = new AiMcpController(null, null, null, null, null, authSessionService, null);
+        assertEquals(405, mcp.handleGet().getStatusCode().value(), "GET /api/ai/mcp must return 405");
+
+        var tools = mcp.getApprovedTools();
+        assertEquals(17, tools.size(), "Remote MCP must expose exactly 17 approved tools");
+        assertTrue(tools.stream().anyMatch(t -> "check_duplicate".equals(t.get("name"))));
+        assertTrue(tools.stream().anyMatch(t -> "get_contact_activities".equals(t.get("name"))));
+        var logContactTool = tools.stream()
+                .filter(t -> "log_contact_activity".equals(t.get("name")))
+                .findFirst()
+                .orElseThrow();
+        @SuppressWarnings("unchecked")
+        Map<String, Object> schema = (Map<String, Object>) logContactTool.get("inputSchema");
+        @SuppressWarnings("unchecked")
+        List<String> required = (List<String>) schema.get("required");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> props = (Map<String, Object>) schema.get("properties");
+
+        assertTrue(required.containsAll(List.of("companyId", "contactId", "activityType", "description")));
+        assertTrue(props.containsKey("activityDate"));
+        assertFalse(props.containsKey("title"));
+        assertFalse(props.containsKey("outcome"));
+    }
+
+    // =========================================================================
+    // TEST 39: AI Token Scope Enforcement & Expiration
+    // =========================================================================
+    @Test
+    @DisplayName("Test 39: READ-only token is blocked from writes; expired token is rejected")
+    public void test39_TokenScopeEnforcementAndExpiration() throws ServletException, IOException {
+        var readOnlyRes = authSessionService.generateAiToken("emp2", "ANTIGRAVITY", "Madhan ReadOnly", "READ");
+        MockHttpServletRequest req = new MockHttpServletRequest("POST", "/api/ai/companies");
+        req.addHeader("Authorization", "Bearer " + readOnlyRes.rawToken());
+        MockHttpServletResponse resp = new MockHttpServletResponse();
+        TestFilterChain chain = new TestFilterChain();
+        authSecurityFilter.doFilter(req, resp, chain);
+
+        assertTrue(chain.isExecuted());
+        assertEquals("emp2", req.getAttribute("crm_member_id"));
+        assertEquals("READ", req.getAttribute("authenticated_ai_scopes"));
+
+        AiIntegrationController aiCtrl = new AiIntegrationController(null, null, null, null, null, authSessionService);
+        var leadReq = new com.appzys.crm.dto.AiLeadCreateRequest();
+        leadReq.setName("Test Co");
+        leadReq.setOfficialWebsite("https://test.example.com");
+        var createResp = aiCtrl.createLead(leadReq, req);
+        assertEquals(403, createResp.getStatusCode().value(), "READ-only token must get 403 on write endpoint");
+
+        // Remote MCP also blocks READ-only token on create_company
+        AiMcpController mcp = new AiMcpController(null, null, null, null, null, authSessionService, new com.fasterxml.jackson.databind.ObjectMapper());
+        var mcpCallResp = mcp.handleMcpPost(Map.of(
+                "jsonrpc", "2.0",
+                "id", 10,
+                "method", "tools/call",
+                "params", Map.of("name", "create_company", "arguments", Map.of("name", "Test Co", "officialWebsite", "https://test.example.com"))
+        ), req);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> mcpResult = (Map<String, Object>) mcpCallResp.getBody().get("result");
+        assertEquals(Boolean.TRUE, mcpResult.get("isError"), "READ-only token must fail on write MCP tool");
+
+        // Expired token must be rejected with 401
+        AiToken expiredEntity = aiTokenRepository.findByTokenId(readOnlyRes.tokenId()).orElseThrow();
+        expiredEntity.setExpiresAt(LocalDateTime.now().minusMinutes(5));
+        aiTokenRepository.save(expiredEntity);
+        authSessionService.clearCache();
+
+        MockHttpServletRequest expiredReq = new MockHttpServletRequest("GET", "/api/ai/dashboard/overview");
+        expiredReq.addHeader("Authorization", "Bearer " + readOnlyRes.rawToken());
+        MockHttpServletResponse expiredResp = new MockHttpServletResponse();
+        authSecurityFilter.doFilter(expiredReq, expiredResp, new TestFilterChain());
+        assertEquals(401, expiredResp.getStatus(), "Expired AI token must receive 401");
+    }
+
+    // =========================================================================
+    // TEST 40: MCP Protocol Negotiation & Notification Handling
+    // =========================================================================
+    @Test
+    @DisplayName("Test 40: Remote MCP negotiates protocolVersion and accepts all notifications")
+    public void test40_McpNotificationsAndProtocolNegotiation() {
+        AiMcpController mcp = new AiMcpController(null, null, null, null, null, authSessionService, new com.fasterxml.jackson.databind.ObjectMapper());
+        MockHttpServletRequest httpReq = new MockHttpServletRequest("POST", "/api/ai/mcp");
+        httpReq.setAttribute("authenticated_ai_token_id", "tok-123");
+
+        var initResp = mcp.handleMcpPost(Map.of(
+                "jsonrpc", "2.0",
+                "id", 1,
+                "method", "initialize",
+                "params", Map.of("protocolVersion", "2025-06-18")
+        ), httpReq);
+        assertEquals(200, initResp.getStatusCode().value());
+        assertEquals("tok-123", initResp.getHeaders().getFirst("Mcp-Session-Id"));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> initResult = (Map<String, Object>) initResp.getBody().get("result");
+        assertEquals("2025-06-18", initResult.get("protocolVersion"));
+
+        var notifResp = mcp.handleMcpPost(Map.of(
+                "jsonrpc", "2.0",
+                "method", "notifications/cancelled",
+                "params", Map.of("requestId", 1)
+        ), httpReq);
+        assertEquals(202, notifResp.getStatusCode().value(), "All notifications/* must return 202 Accepted");
+        assertNull(notifResp.getBody(), "Notification response must have no body");
+    }
+
+    // =========================================================================
     // In-Memory Repository Implementations
     // =========================================================================
     public static class TestFilterChain implements FilterChain {
@@ -1202,5 +1525,87 @@ public class SecurityArchitectureTestSuite {
         } else {
             System.exit(0);
         }
+    }
+
+    public static class InMemoryAiTokenRepository implements AiTokenRepository {
+        private final Map<Long, AiToken> storage = new ConcurrentHashMap<>();
+        private long seq = 1L;
+
+        @Override public synchronized <S extends AiToken> S save(S entity) {
+            if (entity.getId() == null) entity.setId(seq++);
+            storage.put(entity.getId(), entity);
+            return entity;
+        }
+        @Override public Optional<AiToken> findByTokenHashAndIsRevokedFalse(String tokenHash) {
+            return storage.values().stream()
+                    .filter(t -> t.getTokenHash().equals(tokenHash) && !Boolean.TRUE.equals(t.getIsRevoked()))
+                    .findFirst();
+        }
+        @Override public Optional<AiToken> findByTokenId(String tokenId) {
+            return storage.values().stream().filter(t -> t.getTokenId().equals(tokenId)).findFirst();
+        }
+        @Override public List<AiToken> findByMemberIdOrderByCreatedAtDesc(String memberId) {
+            return storage.values().stream().filter(t -> t.getMemberId().equals(memberId)).toList();
+        }
+        @Override public int revokeByTokenId(String tokenId, LocalDateTime now) {
+            int count = 0;
+            for (AiToken t : storage.values()) {
+                if (t.getTokenId().equals(tokenId) && !Boolean.TRUE.equals(t.getIsRevoked())) {
+                    t.setIsRevoked(true);
+                    t.setRevokedAt(now);
+                    count++;
+                }
+            }
+            return count;
+        }
+        @Override public int revokeAllByMemberId(String memberId, LocalDateTime now) {
+            int count = 0;
+            for (AiToken t : storage.values()) {
+                if (t.getMemberId().equalsIgnoreCase(memberId) && !Boolean.TRUE.equals(t.getIsRevoked())) {
+                    t.setIsRevoked(true);
+                    t.setRevokedAt(now);
+                    count++;
+                }
+            }
+            return count;
+        }
+        @Override public int updateLastUsedAt(String tokenId, LocalDateTime now) {
+            for (AiToken t : storage.values()) {
+                if (t.getTokenId().equals(tokenId)) {
+                    t.setLastUsedAt(now);
+                    return 1;
+                }
+            }
+            return 0;
+        }
+        @Override public List<AiToken> findAll() { return new ArrayList<>(storage.values()); }
+        @Override public List<AiToken> findAllById(Iterable<Long> ids) { return Collections.emptyList(); }
+        @Override public long count() { return storage.size(); }
+        @Override public void deleteById(Long id) { storage.remove(id); }
+        @Override public void delete(AiToken entity) { storage.remove(entity.getId()); }
+        @Override public void deleteAllById(Iterable<? extends Long> ids) {}
+        @Override public void deleteAll(Iterable<? extends AiToken> entities) {}
+        @Override public void deleteAll() { storage.clear(); }
+        @Override public <S extends AiToken> List<S> saveAll(Iterable<S> entities) { return Collections.emptyList(); }
+        @Override public Optional<AiToken> findById(Long id) { return Optional.ofNullable(storage.get(id)); }
+        @Override public boolean existsById(Long id) { return storage.containsKey(id); }
+        @Override public void flush() {}
+        @Override public <S extends AiToken> S saveAndFlush(S entity) { return save(entity); }
+        @Override public <S extends AiToken> List<S> saveAllAndFlush(Iterable<S> entities) { return Collections.emptyList(); }
+        @Override public void deleteAllInBatch(Iterable<AiToken> entities) {}
+        @Override public void deleteAllByIdInBatch(Iterable<Long> ids) {}
+        @Override public void deleteAllInBatch() {}
+        @Override public AiToken getOne(Long id) { return findById(id).orElse(null); }
+        @Override public AiToken getById(Long id) { return findById(id).orElse(null); }
+        @Override public AiToken getReferenceById(Long id) { return findById(id).orElse(null); }
+        @Override public <S extends AiToken> Optional<S> findOne(Example<S> example) { return Optional.empty(); }
+        @Override public <S extends AiToken> List<S> findAll(Example<S> example) { return Collections.emptyList(); }
+        @Override public <S extends AiToken> List<S> findAll(Example<S> example, Sort sort) { return Collections.emptyList(); }
+        @Override public <S extends AiToken> Page<S> findAll(Example<S> example, Pageable pageable) { return Page.empty(); }
+        @Override public <S extends AiToken> long count(Example<S> example) { return 0; }
+        @Override public <S extends AiToken> boolean exists(Example<S> example) { return false; }
+        @Override public <S extends AiToken, R> R findBy(Example<S> example, Function<FluentQuery.FetchableFluentQuery<S>, R> queryFunction) { return null; }
+        @Override public List<AiToken> findAll(Sort sort) { return findAll(); }
+        @Override public Page<AiToken> findAll(Pageable pageable) { return Page.empty(); }
     }
 }

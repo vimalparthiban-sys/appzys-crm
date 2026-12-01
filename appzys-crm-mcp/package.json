@@ -1,0 +1,13 @@
+{
+  "name": "appzys-crm-mcp",
+  "version": "1.0.0",
+  "description": "MCP server for APPZYS Client Acquisition CRM (/api/ai/**)",
+  "type": "module",
+  "main": "index.js",
+  "bin": {
+    "appzys-crm-mcp": "index.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

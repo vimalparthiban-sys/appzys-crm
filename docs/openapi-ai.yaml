@@ -1,0 +1,685 @@
+openapi: 3.1.0
+info:
+  title: APPZYS Client Acquisition CRM — Employee AI Integration API
+  version: 1.0.0
+  description: >
+    Dedicated, audited, employee-scoped AI integration API for APPZYS CRM.
+    Operates on the shared APPZYS CRM TiDB database using standard CRM business logic.
+    Destructive DELETE operations and /api/admin/** routes are strictly excluded.
+servers:
+  - url: https://appzys-crm-backend.onrender.com
+    description: APPZYS CRM Production Backend (Render)
+security:
+  - bearerAuth: []
+paths:
+  /api/ai/dashboard/overview:
+    get:
+      operationId: getDashboardOverview
+      summary: Get CRM dashboard summary
+      description: Returns pipeline counts, today's follow-ups, overdue follow-ups, upcoming follow-ups, and recent activities.
+      responses:
+        "200":
+          description: Dashboard overview data
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DashboardOverviewDto"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "429":
+          $ref: "#/components/responses/RateLimitError"
+
+  /api/ai/companies/search:
+    get:
+      operationId: searchCompanies
+      summary: Search and filter company leads
+      parameters:
+        - name: search
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Search text across company name, website, or contact details
+        - name: status
+          in: query
+          required: false
+          schema:
+            $ref: "#/components/schemas/LeadStatus"
+          description: Filter by pipeline status
+      responses:
+        "200":
+          description: Matching companies (up to 50 items)
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/CompanyDetailDto"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "429":
+          $ref: "#/components/responses/RateLimitError"
+
+  /api/ai/companies/{id}:
+    get:
+      operationId: getCompanyById
+      summary: Get full company details by ID
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        "200":
+          description: Full company record including contacts, follow-ups, and activities
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CompanyDetailDto"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+    put:
+      operationId: updateCompany
+      summary: Update company details
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LeadUpdateRequest"
+      responses:
+        "200":
+          description: Updated company details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CompanyDetailDto"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "429":
+          $ref: "#/components/responses/RateLimitError"
+
+  /api/ai/companies/check-duplicate:
+    post:
+      operationId: checkDuplicateCompany
+      summary: Check if a company already exists before creation
+      parameters:
+        - name: name
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: officialWebsite
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: sourceUrl
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Duplicate check result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DuplicateCheckResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+
+  /api/ai/companies:
+    post:
+      operationId: createCompany
+      summary: Create a new company lead (with duplicate protection)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AiLeadCreateRequest"
+            example:
+              name: ABC Technologies
+              officialWebsite: https://abctech.example.com
+              contactPerson: Ravi Kumar
+              email: ravi@abctech.example.com
+              source: LinkedIn
+              notes: Potential SaaS client
+              nextFollowUpDate: "2026-11-26"
+              followUpReason: Intro call
+      responses:
+        "201":
+          description: Company created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CompanyDetailDto"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "409":
+          description: Duplicate company rejected
+        "429":
+          $ref: "#/components/responses/RateLimitError"
+
+  /api/ai/companies/{id}/status:
+    patch:
+      operationId: updateCompanyStatus
+      summary: Update company pipeline status
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status:
+                  $ref: "#/components/schemas/LeadStatus"
+      responses:
+        "200":
+          description: Updated company
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CompanyDetailDto"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+
+  /api/ai/companies/{companyId}/contacts:
+    get:
+      operationId: listCompanyContacts
+      summary: List all contacts for a company
+      parameters:
+        - name: companyId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        "200":
+          description: List of contacts
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/CompanyContactDto"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+    post:
+      operationId: createCompanyContact
+      summary: Add a contact person to a company
+      parameters:
+        - name: companyId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AiContactCreateRequest"
+      responses:
+        "201":
+          description: Created contact
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CompanyContactDto"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+
+  /api/ai/companies/{companyId}/contacts/{contactId}:
+    get:
+      operationId: getCompanyContact
+      summary: Get a specific contact person
+      parameters:
+        - name: companyId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: contactId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        "200":
+          description: Contact details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CompanyContactDto"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+    put:
+      operationId: updateCompanyContact
+      summary: Update a contact person
+      parameters:
+        - name: companyId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: contactId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CompanyContactUpdateRequest"
+      responses:
+        "200":
+          description: Updated contact
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CompanyContactDto"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+
+  /api/ai/companies/{companyId}/contacts/{contactId}/status:
+    patch:
+      operationId: updateContactStatus
+      summary: Update a contact person's pipeline status
+      parameters:
+        - name: companyId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: contactId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status:
+                  $ref: "#/components/schemas/LeadStatus"
+      responses:
+        "200":
+          description: Updated contact
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CompanyContactDto"
+
+  /api/ai/companies/{companyId}/contacts/{contactId}/activities:
+    get:
+      operationId: listContactActivities
+      summary: Get outreach activities for a specific contact
+      parameters:
+        - name: companyId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: contactId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        "200":
+          description: Contact activities
+    post:
+      operationId: logContactActivity
+      summary: Log a person-specific outreach activity
+      parameters:
+        - name: companyId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: contactId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AddPersonActivityRequest"
+      responses:
+        "201":
+          description: Activity logged
+
+  /api/ai/companies/{companyId}/follow-ups:
+    post:
+      operationId: scheduleFollowUp
+      summary: Schedule or reschedule a follow-up for a company
+      parameters:
+        - name: companyId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [date, reason]
+              properties:
+                date:
+                  type: string
+                  format: date
+                  example: "2026-11-26"
+                reason:
+                  type: string
+                  example: Follow up on proposal
+      responses:
+        "200":
+          description: Follow-up scheduled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CompanyDetailDto"
+
+  /api/ai/companies/{companyId}/follow-ups/{followUpId}/complete:
+    patch:
+      operationId: completeFollowUp
+      summary: Mark a scheduled follow-up as completed
+      parameters:
+        - name: companyId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: followUpId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        "200":
+          description: Follow-up marked completed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CompanyDetailDto"
+
+  /api/ai/companies/{companyId}/activities:
+    post:
+      operationId: logCompanyActivity
+      summary: Log a company-level outreach activity (CALL, EMAIL, MEETING, NOTE)
+      parameters:
+        - name: companyId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AiActivityCreateRequest"
+      responses:
+        "201":
+          description: Activity logged
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Per-employee revocable AI bearer token bound to emp2 (Madhan)
+
+  responses:
+    BadRequestError:
+      description: Validation or malformed input error
+    UnauthorizedError:
+      description: Missing, invalid, expired, or revoked AI token
+    NotFoundError:
+      description: Resource not found
+    RateLimitError:
+      description: Per-token rate limit exceeded (60 requests/minute)
+
+  schemas:
+    LeadStatus:
+      type: string
+      enum:
+        - FOUND
+        - CONTACTED
+        - REPLY_RECEIVED
+        - INTERESTED
+        - MEETING
+        - CONVERTED
+        - NO_REPLY
+        - REJECTED
+
+    AiLeadCreateRequest:
+      type: object
+      required: [name, officialWebsite]
+      properties:
+        name:
+          type: string
+        officialWebsite:
+          type: string
+        contactPerson:
+          type: string
+        email:
+          type: string
+        phone:
+          type: string
+        source:
+          type: string
+        notes:
+          type: string
+        status:
+          $ref: "#/components/schemas/LeadStatus"
+        nextFollowUpDate:
+          type: string
+          format: date
+        followUpReason:
+          type: string
+
+    LeadUpdateRequest:
+      type: object
+      properties:
+        name:
+          type: string
+        officialWebsite:
+          type: string
+        contactPerson:
+          type: string
+        email:
+          type: string
+        phone:
+          type: string
+        status:
+          $ref: "#/components/schemas/LeadStatus"
+
+    AiContactCreateRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+        role:
+          type: string
+        email:
+          type: string
+        phone:
+          type: string
+        linkedinUrl:
+          type: string
+
+    CompanyContactUpdateRequest:
+      type: object
+      required: [personName]
+      properties:
+        personName:
+          type: string
+        designation:
+          type: string
+        email:
+          type: string
+        phone:
+          type: string
+        linkedinUrl:
+          type: string
+
+    AiActivityCreateRequest:
+      type: object
+      required: [type, description]
+      properties:
+        type:
+          type: string
+          example: CALL
+        description:
+          type: string
+
+    AddPersonActivityRequest:
+      type: object
+      required: [activityType, description]
+      properties:
+        activityType:
+          type: string
+          example: CALL
+        platform:
+          type: string
+          example: Phone
+        activityDate:
+          type: string
+          format: date
+          example: "2026-11-25"
+        description:
+          type: string
+          example: Spoke with decision maker regarding Q1 proposal
+
+    CompanyDetailDto:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        officialWebsite:
+          type: string
+        contactPerson:
+          type: string
+        email:
+          type: string
+        phone:
+          type: string
+        status:
+          $ref: "#/components/schemas/LeadStatus"
+        activeFollowUpId:
+          type: integer
+          format: int64
+        nextFollowUpDate:
+          type: string
+          format: date
+        nextFollowUpReason:
+          type: string
+        followUpUrgency:
+          type: string
+
+    CompanyContactDto:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        companyId:
+          type: integer
+          format: int64
+        personName:
+          type: string
+        designation:
+          type: string
+        email:
+          type: string
+        phone:
+          type: string
+        linkedinUrl:
+          type: string
+        status:
+          $ref: "#/components/schemas/LeadStatus"
+
+    DuplicateCheckResponse:
+      type: object
+      properties:
+        duplicateFound:
+          type: boolean
+        reason:
+          type: string
+
+    DashboardOverviewDto:
+      type: object
+      properties:
+        totalLeads:
+          type: integer
+        contacted:
+          type: integer
+        followUpToday:
+          type: integer
+        overdue:
+          type: integer
+        interested:
+          type: integer
+        converted:
+          type: integer
+        pipelineBreakdown:
+          type: object
+          additionalProperties:
+            type: integer

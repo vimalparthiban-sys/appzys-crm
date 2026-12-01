@@ -2,9 +2,11 @@ package com.appzys.crm.service;
 
 import com.appzys.crm.dto.InviteExchangeRequest;
 import com.appzys.crm.dto.InviteExchangeResponse;
+import com.appzys.crm.model.AiToken;
 import com.appzys.crm.model.AuthInvite;
 import com.appzys.crm.model.Employee;
 import com.appzys.crm.model.MemberSession;
+import com.appzys.crm.repository.AiTokenRepository;
 import com.appzys.crm.repository.AuthInviteRepository;
 import com.appzys.crm.repository.EmployeeRepository;
 import com.appzys.crm.repository.MemberSessionRepository;
@@ -33,18 +35,27 @@ public class AuthSessionService {
     private final AuthInviteRepository authInviteRepository;
     private final MemberSessionRepository memberSessionRepository;
     private final EmployeeRepository employeeRepository;
+    private final AiTokenRepository aiTokenRepository;
 
     public AuthSessionService() {
-        this(null, null, null);
+        this(null, null, null, null);
+    }
+
+    public AuthSessionService(AuthInviteRepository authInviteRepository,
+                              MemberSessionRepository memberSessionRepository,
+                              EmployeeRepository employeeRepository) {
+        this(authInviteRepository, memberSessionRepository, employeeRepository, null);
     }
 
     @Autowired
     public AuthSessionService(AuthInviteRepository authInviteRepository,
                               MemberSessionRepository memberSessionRepository,
-                              EmployeeRepository employeeRepository) {
+                              EmployeeRepository employeeRepository,
+                              AiTokenRepository aiTokenRepository) {
         this.authInviteRepository = authInviteRepository;
         this.memberSessionRepository = memberSessionRepository;
         this.employeeRepository = employeeRepository;
+        this.aiTokenRepository = aiTokenRepository;
     }
 
     @Value("${crm.security.auth-secret:local-development-transient-secret-key-minimum-32-chars}")
@@ -68,6 +79,12 @@ public class AuthSessionService {
     @Value("${crm.ai.chatgpt-key:cg-ai-key-sec-chatgptwork-crm-2026-v2}")
     private String aiChatgptKey;
 
+    @Value("${crm.ai.rate-limit-per-minute:60}")
+    private int aiRateLimitPerMinute = 60;
+
+    @Value("${crm.ai.legacy-keys-enabled:true}")
+    private boolean legacyAiKeysEnabled = true;
+
     private final BCryptPasswordEncoder passwordEncoder = new BCryptPasswordEncoder();
     private final SecureRandom secureRandom = new SecureRandom();
 
@@ -78,6 +95,8 @@ public class AuthSessionService {
     private final Map<String, CachedSession> sessionCache = new ConcurrentHashMap<>();
     private final Map<String, CachedStatus> employeeStatusCache = new ConcurrentHashMap<>();
     private final Map<String, RateLimitTracker> rateLimitMap = new ConcurrentHashMap<>();
+    private final Map<String, CachedAiToken> aiTokenCache = new ConcurrentHashMap<>();
+    private final Map<String, AiRateBucket> aiRateLimits = new ConcurrentHashMap<>();
 
     // Administrative staging of initial enrollment links (never logged, queryable only by Master Admin)
     private final Map<String, AdminInviteRecord> initialInviteLinks = new LinkedHashMap<>();
@@ -109,6 +128,65 @@ public class AuthSessionService {
             String rawPin,
             LocalDateTime createdAt
     ) {}
+
+    public record AiPrincipal(
+            String tokenId,
+            String memberId,
+            String memberName,
+            String clientType,
+            String scopes,
+            boolean legacyGlobalKey
+    ) {}
+
+    public record CachedAiToken(
+            String tokenId,
+            String tokenHash,
+            String memberId,
+            String memberName,
+            String clientType,
+            String scopes,
+            boolean isRevoked,
+            long expiresAtMillis,
+            long cachedAtMillis
+    ) {
+        public boolean isStale() {
+            return (System.currentTimeMillis() - cachedAtMillis) > CACHE_TTL_MILLIS;
+        }
+    }
+
+    public record AiTokenCreationResult(
+            String tokenId,
+            String rawToken,
+            String memberId,
+            String memberName,
+            String clientType,
+            String label,
+            String scopes,
+            LocalDateTime createdAt
+    ) {}
+
+    public static class AiRateBucket {
+        private long windowStartMillis = System.currentTimeMillis();
+        private int count = 0;
+
+        public synchronized boolean tryAcquire(int limitPerMinute) {
+            long now = System.currentTimeMillis();
+            if (now - windowStartMillis >= 60_000L) {
+                windowStartMillis = now;
+                count = 0;
+            }
+            if (count >= limitPerMinute) {
+                return false;
+            }
+            count++;
+            return true;
+        }
+
+        public synchronized long getRetryAfterSeconds() {
+            long elapsed = System.currentTimeMillis() - windowStartMillis;
+            return Math.max(1L, (60_000L - elapsed + 999L) / 1000L);
+        }
+    }
 
     public static class RateLimitTracker {
         private int failedAttempts = 0;
@@ -563,10 +641,14 @@ public class AuthSessionService {
         }
 
         int revokedSessions = memberSessionRepository.revokeAllByMemberId(memberId, now);
+        if (aiTokenRepository != null) {
+            aiTokenRepository.revokeAllByMemberId(memberId, now);
+        }
 
         // Instant cache eviction
         employeeStatusCache.put(memberId, new CachedStatus(false, System.currentTimeMillis()));
         sessionCache.entrySet().removeIf(entry -> entry.getValue().memberId().equalsIgnoreCase(memberId));
+        aiTokenCache.entrySet().removeIf(entry -> entry.getValue().memberId().equalsIgnoreCase(memberId));
 
         log.warn("ADMIN REVOCATION: Employee [{}] has been REVOKED globally. Total sessions invalidated: {}",
                 memberId, revokedSessions);
@@ -648,10 +730,202 @@ public class AuthSessionService {
     }
 
     /**
+     * Generates a cryptographically secure, SHA-256 hashed AI token bound strictly to an active employee.
+     * Raw token is returned ONCE in the result and never persisted or logged.
+     */
+    @Transactional
+    public AiTokenCreationResult generateAiToken(String memberId, String clientType, String label, String scopes) {
+        if (aiTokenRepository == null) {
+            throw new IllegalStateException("AI token repository is not configured.");
+        }
+        if (memberId == null || memberId.isBlank()) {
+            throw new IllegalArgumentException("memberId is required");
+        }
+        String normalizedClient = clientType != null ? clientType.trim().toUpperCase(Locale.ROOT) : "";
+        if (!"CHATGPT".equals(normalizedClient) && !"ANTIGRAVITY".equals(normalizedClient)) {
+            throw new IllegalArgumentException("clientType must be CHATGPT or ANTIGRAVITY");
+        }
+        if (employeeRepository != null) {
+            Employee emp = employeeRepository.findById(memberId)
+                    .orElseThrow(() -> new IllegalArgumentException("Employee not found: " + memberId));
+            if (!emp.isActive()) {
+                throw new IllegalStateException("Cannot generate AI token for revoked employee: " + memberId);
+            }
+        }
+
+        byte[] tokenBytes = new byte[32];
+        secureRandom.nextBytes(tokenBytes);
+        String rawToken = "appzys_ai_" + Base64.getUrlEncoder().withoutPadding().encodeToString(tokenBytes);
+        String tokenHash = sha256(rawToken);
+        String tokenId = UUID.randomUUID().toString();
+        String effectiveLabel = (label != null && !label.isBlank())
+                ? label.trim()
+                : getMemberName(memberId) + " " + normalizedClient;
+        String effectiveScopes = (scopes != null && !scopes.isBlank())
+                ? scopes.trim()
+                : "READ,WRITE_LEADS,WRITE_CONTACTS,WRITE_FOLLOWUPS,WRITE_ACTIVITIES";
+
+        AiToken entity = AiToken.builder()
+                .tokenId(tokenId)
+                .tokenHash(tokenHash)
+                .memberId(memberId)
+                .clientType(normalizedClient)
+                .label(effectiveLabel)
+                .scopes(effectiveScopes)
+                .isRevoked(false)
+                .createdAt(LocalDateTime.now())
+                .build();
+
+        aiTokenRepository.save(entity);
+        String memberName = getMemberName(memberId);
+        log.info("ADMIN AI TOKEN PROVISIONED: Created {} AI credential (tokenId: {}) for [{}] ({})",
+                normalizedClient, tokenId, memberName, memberId);
+
+        return new AiTokenCreationResult(
+                tokenId,
+                rawToken,
+                memberId,
+                memberName,
+                normalizedClient,
+                effectiveLabel,
+                effectiveScopes,
+                entity.getCreatedAt()
+        );
+    }
+
+    /**
+     * Validates a per-employee AI token against crm_ai_tokens with a 5-second cache TTL
+     * and enforces active employee status. Never logs raw tokens.
+     */
+    @Transactional
+    public Optional<AiPrincipal> validateEmployeeAiToken(String rawToken) {
+        if (rawToken == null || rawToken.isBlank()) {
+            return Optional.empty();
+        }
+        if (aiTokenRepository != null) {
+            String tokenHash = sha256(rawToken);
+            CachedAiToken cached = aiTokenCache.get(tokenHash);
+            if (cached != null && !cached.isStale()) {
+                if (cached.isRevoked()) {
+                    aiTokenCache.remove(tokenHash);
+                    return Optional.empty();
+                }
+                if (cached.expiresAtMillis() > 0 && System.currentTimeMillis() > cached.expiresAtMillis()) {
+                    aiTokenCache.remove(tokenHash);
+                    return Optional.empty();
+                }
+                if (!isEmployeeActive(cached.memberId())) {
+                    aiTokenCache.remove(tokenHash);
+                    return Optional.empty();
+                }
+                return Optional.of(new AiPrincipal(
+                        cached.tokenId(),
+                        cached.memberId(),
+                        cached.memberName(),
+                        cached.clientType(),
+                        cached.scopes(),
+                        false
+                ));
+            }
+
+            Optional<AiToken> tokenOpt = aiTokenRepository.findByTokenHashAndIsRevokedFalse(tokenHash);
+            if (tokenOpt.isPresent()) {
+                AiToken t = tokenOpt.get();
+                long expiresMillis = 0L;
+                if (t.getExpiresAt() != null) {
+                    expiresMillis = t.getExpiresAt().atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli();
+                    if (System.currentTimeMillis() > expiresMillis) {
+                        aiTokenCache.remove(tokenHash);
+                        return Optional.empty();
+                    }
+                }
+                if (!isEmployeeActive(t.getMemberId())) {
+                    aiTokenCache.remove(tokenHash);
+                    return Optional.empty();
+                }
+
+                String memberName = getMemberName(t.getMemberId());
+                aiTokenRepository.updateLastUsedAt(t.getTokenId(), LocalDateTime.now());
+                aiTokenCache.put(tokenHash, new CachedAiToken(
+                        t.getTokenId(),
+                        tokenHash,
+                        t.getMemberId(),
+                        memberName,
+                        t.getClientType(),
+                        t.getScopes(),
+                        false,
+                        expiresMillis,
+                        System.currentTimeMillis()
+                ));
+                return Optional.of(new AiPrincipal(
+                        t.getTokenId(),
+                        t.getMemberId(),
+                        memberName,
+                        t.getClientType(),
+                        t.getScopes(),
+                        false
+                ));
+            }
+        }
+        return Optional.empty();
+    }
+
+    public static boolean hasAiScope(String grantedScopes, String requiredScope) {
+        if (requiredScope == null || requiredScope.isBlank()) return true;
+        if (grantedScopes == null || grantedScopes.isBlank()) return false;
+        String target = requiredScope.trim().toUpperCase(Locale.ROOT);
+        for (String s : grantedScopes.split(",")) {
+            String trimmed = s.trim().toUpperCase(Locale.ROOT);
+            if (trimmed.equals(target) || trimmed.equals("ALL") || trimmed.equals("*")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public boolean checkAiRateLimit(String rateKey) {
+        if (rateKey == null || rateKey.isBlank()) return true;
+        AiRateBucket bucket = aiRateLimits.computeIfAbsent(rateKey, k -> new AiRateBucket());
+        return bucket.tryAcquire(aiRateLimitPerMinute);
+    }
+
+    public long getAiRateLimitRetryAfterSeconds(String rateKey) {
+        AiRateBucket bucket = aiRateLimits.get(rateKey);
+        return bucket != null ? bucket.getRetryAfterSeconds() : 60L;
+    }
+
+    @Transactional
+    public boolean revokeAiToken(String tokenId) {
+        if (aiTokenRepository == null || tokenId == null || tokenId.isBlank()) return false;
+        int updated = aiTokenRepository.revokeByTokenId(tokenId, LocalDateTime.now());
+        aiTokenCache.entrySet().removeIf(entry -> entry.getValue().tokenId().equals(tokenId));
+        if (updated > 0) {
+            log.warn("ADMIN AI TOKEN REVOKED: tokenId={}", tokenId);
+            return true;
+        }
+        return false;
+    }
+
+    @Transactional
+    public int revokeAllAiTokensForEmployee(String memberId) {
+        if (aiTokenRepository == null || memberId == null || memberId.isBlank()) return 0;
+        int count = aiTokenRepository.revokeAllByMemberId(memberId, LocalDateTime.now());
+        aiTokenCache.entrySet().removeIf(entry -> entry.getValue().memberId().equalsIgnoreCase(memberId));
+        log.warn("ADMIN AI TOKENS REVOKED: memberId={}, count={}", memberId, count);
+        return count;
+    }
+
+    @Transactional(readOnly = true)
+    public List<AiToken> listAiTokensForEmployee(String memberId) {
+        if (aiTokenRepository == null || memberId == null || memberId.isBlank()) return Collections.emptyList();
+        return aiTokenRepository.findByMemberIdOrderByCreatedAtDesc(memberId);
+    }
+
+    /**
      * Validates dedicated M2M AI agent tokens (Antigravity and ChatGPT Work).
      */
     public Optional<String> validateAiToken(String token) {
-        if (token == null || token.isBlank()) return Optional.empty();
+        if (!legacyAiKeysEnabled || token == null || token.isBlank()) return Optional.empty();
 
         if (constantTimeEquals(token, aiAntigravityKey)) {
             return Optional.of("AI:Antigravity");
@@ -662,6 +936,10 @@ public class AuthSessionService {
         return Optional.empty();
     }
 
+    public void setLegacyAiKeysEnabled(boolean legacyAiKeysEnabled) {
+        this.legacyAiKeysEnabled = legacyAiKeysEnabled;
+    }
+
     public boolean validateMasterAdminKey(String key) {
         if (key == null || key.isBlank()) return false;
         return constantTimeEquals(key, masterAdminKey);
@@ -670,6 +948,11 @@ public class AuthSessionService {
     public void clearCache() {
         sessionCache.clear();
         employeeStatusCache.clear();
+        aiTokenCache.clear();
+    }
+
+    public void setAiRateLimitPerMinute(int aiRateLimitPerMinute) {
+        this.aiRateLimitPerMinute = aiRateLimitPerMinute;
     }
 
     public void setAuthSecret(String authSecret) {
