@@ -24,6 +24,9 @@ public class Employee {
     @Column(name = "status", length = 20, nullable = false)
     private String status; // ACTIVE, REVOKED
 
+    @Column(name = "password_hash", length = 100)
+    private String passwordHash;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private LocalDateTime createdAt;
 
@@ -47,5 +50,9 @@ public class Employee {
 
     public boolean isActive() {
         return "ACTIVE".equalsIgnoreCase(status);
+    }
+
+    public boolean hasPassword() {
+        return passwordHash != null && !passwordHash.isBlank();
     }
 }

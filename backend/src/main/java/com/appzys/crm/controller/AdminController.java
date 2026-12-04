@@ -1,17 +1,26 @@
 package com.appzys.crm.controller;
 
+import com.appzys.crm.model.Activity;
 import com.appzys.crm.model.AiToken;
 import com.appzys.crm.model.Employee;
 import com.appzys.crm.model.MemberSession;
+import com.appzys.crm.repository.ActivityRepository;
 import com.appzys.crm.repository.AiAuditLogRepository;
 import com.appzys.crm.repository.EmployeeRepository;
 import com.appzys.crm.repository.MemberSessionRepository;
 import com.appzys.crm.service.AuthSessionService;
+import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.*;
 
 @Slf4j
@@ -24,6 +33,43 @@ public class AdminController {
     private final EmployeeRepository employeeRepository;
     private final MemberSessionRepository memberSessionRepository;
     private final AiAuditLogRepository aiAuditLogRepository;
+    private final ActivityRepository activityRepository;
+
+    @PostMapping("/login")
+    public ResponseEntity<?> adminLogin(
+            @RequestBody Map<String, String> body,
+            HttpServletRequest httpRequest
+    ) {
+        String password = body != null ? body.get("password") : null;
+        AuthSessionService.AdminLoginResult res = authSessionService.loginAdmin(password, httpRequest);
+        if (res.rateLimited()) {
+            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                    .header(HttpHeaders.RETRY_AFTER, String.valueOf(res.retryAfterSeconds()))
+                    .body(Map.of("authenticated", false, "message", res.message()));
+        }
+        if (!res.success()) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                    .body(Map.of("authenticated", false, "message", res.message()));
+        }
+        return ResponseEntity.ok(Map.of(
+                "authenticated", true,
+                "token", res.token(),
+                "sharedUsername", authSessionService.getSharedUsername(),
+                "message", res.message()
+        ));
+    }
+
+    @PostMapping("/change-password")
+    public ResponseEntity<?> changeAdminPassword(@RequestBody Map<String, String> body) {
+        try {
+            String currentPassword = body != null ? body.get("currentPassword") : null;
+            String newPassword = body != null ? body.get("newPassword") : null;
+            authSessionService.changeAdminPassword(currentPassword, newPassword);
+            return ResponseEntity.ok(Map.of("status", "UPDATED", "message", "Admin password updated successfully. Please log in again."));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("message", e.getMessage()));
+        }
+    }
 
     /**
      * Lists all 4 company employee accounts, active/revoked status, and enrolled devices.
@@ -39,11 +85,12 @@ public class AdminController {
 
             List<Map<String, Object>> deviceList = new ArrayList<>();
             for (MemberSession s : sessions) {
+                if (Boolean.TRUE.equals(s.getIsRevoked())) continue;
                 deviceList.add(Map.of(
-                        "sessionId", s.getSessionId().substring(0, 8) + "...",
+                        "sessionId", s.getSessionId(),
                         "deviceName", s.getDeviceName() != null ? s.getDeviceName() : "Unknown Device",
                         "ipAddress", s.getIpAddress() != null ? s.getIpAddress() : "Unknown",
-                        "isRevoked", Boolean.TRUE.equals(s.getIsRevoked()),
+                        "isRevoked", false,
                         "lastActiveAt", s.getLastActiveAt() != null ? s.getLastActiveAt().toString() : s.getCreatedAt().toString()
                 ));
             }
@@ -52,6 +99,8 @@ public class AdminController {
             empData.put("memberId", emp.getMemberId());
             empData.put("memberName", emp.getMemberName());
             empData.put("status", emp.getStatus());
+            empData.put("hasPassword", emp.hasPassword());
+            empData.put("sharedUsername", authSessionService.getSharedUsername());
             empData.put("activeDeviceCount", activeDeviceCount);
             empData.put("totalEnrolledDevices", sessions.size());
             empData.put("devices", deviceList);
@@ -228,5 +277,145 @@ public class AdminController {
             return ResponseEntity.ok(aiAuditLogRepository.findTop50ByMemberIdOrderByCreatedAtDesc(memberId.trim()));
         }
         return ResponseEntity.ok(aiAuditLogRepository.findTop50ByOrderByCreatedAtDesc());
+    }
+
+    @PostMapping("/employees")
+    public ResponseEntity<?> createEmployee(@RequestBody Map<String, String> body) {
+        try {
+            String memberName = body != null ? body.get("memberName") : null;
+            String password = body != null ? body.get("password") : null;
+            Employee created = authSessionService.createMember(memberName, password);
+            return ResponseEntity.status(201).body(Map.of(
+                    "status", "CREATED",
+                    "memberId", created.getMemberId(),
+                    "memberName", created.getMemberName(),
+                    "message", "Member " + created.getMemberName() + " (" + created.getMemberId() + ") created."
+            ));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("message", e.getMessage()));
+        }
+    }
+
+    @DeleteMapping("/sessions/{sessionId}")
+    public ResponseEntity<?> revokeSingleSession(@PathVariable("sessionId") String sessionId) {
+        boolean revoked = authSessionService.revokeSingleSession(sessionId);
+        if (!revoked) {
+            return ResponseEntity.badRequest().body(Map.of("message", "Device session not found."));
+        }
+        return ResponseEntity.ok(Map.of(
+                "status", "REVOKED",
+                "sessionId", sessionId,
+                "message", "Device/browser session removed."
+        ));
+    }
+
+    @DeleteMapping("/employees/{memberId}")
+    public ResponseEntity<?> deleteEmployee(@PathVariable("memberId") String memberId) {
+        try {
+            authSessionService.deleteMember(memberId);
+            return ResponseEntity.ok(Map.of(
+                    "status", "DELETED",
+                    "memberId", memberId,
+                    "message", "Member " + memberId + " deleted permanently."
+            ));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("message", e.getMessage()));
+        }
+    }
+
+    @PutMapping("/employees/{memberId}/password")
+    public ResponseEntity<?> setEmployeePassword(
+            @PathVariable("memberId") String memberId,
+            @RequestBody Map<String, String> body
+    ) {
+        try {
+            String password = body != null ? body.get("password") : null;
+            authSessionService.setMemberPassword(memberId, password);
+            return ResponseEntity.ok(Map.of(
+                    "status", "UPDATED",
+                    "memberId", memberId,
+                    "message", "Password updated for " + memberId
+            ));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("message", e.getMessage()));
+        }
+    }
+
+    @PutMapping("/employees/{memberId}/name")
+    public ResponseEntity<?> updateEmployeeName(
+            @PathVariable("memberId") String memberId,
+            @RequestBody Map<String, String> body
+    ) {
+        try {
+            String name = body != null ? body.get("memberName") : null;
+            authSessionService.updateMemberName(memberId, name);
+            return ResponseEntity.ok(Map.of(
+                    "status", "UPDATED",
+                    "memberId", memberId,
+                    "memberName", name != null ? name.trim() : "",
+                    "message", "Member name updated."
+            ));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("message", e.getMessage()));
+        }
+    }
+
+    @GetMapping("/daily-activities")
+    public ResponseEntity<?> getDailyActivities(
+            @RequestParam(name = "date", required = false) String dateStr,
+            @RequestParam(name = "memberId", required = false) String memberId
+    ) {
+        LocalDate targetDate = (dateStr != null && !dateStr.isBlank())
+                ? LocalDate.parse(dateStr.trim())
+                : LocalDate.now();
+        LocalDateTime start = targetDate.atStartOfDay();
+        LocalDateTime end = targetDate.atTime(LocalTime.MAX);
+
+        List<Activity> activities = (memberId != null && !memberId.isBlank())
+                ? activityRepository.findByMemberIdAndEventTimestampBetweenOrderByEventTimestampDesc(memberId.trim(), start, end)
+                : activityRepository.findByEventTimestampBetweenOrderByEventTimestampDesc(start, end);
+
+        List<Map<String, Object>> result = new ArrayList<>();
+        for (Activity a : activities) {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("id", a.getId());
+            item.put("memberId", a.getMemberId() != null ? a.getMemberId() : "unknown");
+            item.put("memberName", a.getMemberName() != null ? a.getMemberName() : "Team / Legacy");
+            item.put("activityType", a.getActivityType());
+            item.put("title", a.getTitle());
+            item.put("description", a.getDescription());
+            item.put("companyId", a.getCompany() != null ? a.getCompany().getId() : null);
+            item.put("companyName", a.getCompany() != null ? a.getCompany().getName() : null);
+            item.put("eventTimestamp", a.getEventTimestamp() != null ? a.getEventTimestamp().toString() : null);
+            result.add(item);
+        }
+        return ResponseEntity.ok(Map.of(
+                "date", targetDate.toString(),
+                "total", result.size(),
+                "activities", result
+        ));
+    }
+
+    @GetMapping("/shared-ai-key")
+    public ResponseEntity<?> getSharedAiKey() {
+        return ResponseEntity.ok(Map.of(
+                "sharedAiKey", authSessionService.getEffectiveSharedAiKey(),
+                "crudEnabled", authSessionService.isSharedAiKeyCrudEnabled()
+        ));
+    }
+
+    @PutMapping("/shared-ai-key")
+    public ResponseEntity<?> updateSharedAiKey(@RequestBody Map<String, String> body) {
+        try {
+            String newKey = body != null ? body.get("sharedAiKey") : null;
+            String updated = authSessionService.updateSharedAiKey(newKey);
+            return ResponseEntity.ok(Map.of(
+                    "status", "UPDATED",
+                    "sharedAiKey", updated,
+                    "message", "Shared AI Key updated successfully."
+            ));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("message", e.getMessage()));
+        }
     }
 }

@@ -1,11 +1,14 @@
 package com.appzys.crm.service;
 
+import com.appzys.crm.dto.AuthLoginRequest;
 import com.appzys.crm.dto.InviteExchangeRequest;
 import com.appzys.crm.dto.InviteExchangeResponse;
+import com.appzys.crm.model.AdminSetting;
 import com.appzys.crm.model.AiToken;
 import com.appzys.crm.model.AuthInvite;
 import com.appzys.crm.model.Employee;
 import com.appzys.crm.model.MemberSession;
+import com.appzys.crm.repository.AdminSettingRepository;
 import com.appzys.crm.repository.AiTokenRepository;
 import com.appzys.crm.repository.AuthInviteRepository;
 import com.appzys.crm.repository.EmployeeRepository;
@@ -37,6 +40,9 @@ public class AuthSessionService {
     private final EmployeeRepository employeeRepository;
     private final AiTokenRepository aiTokenRepository;
 
+    @Autowired(required = false)
+    private AdminSettingRepository adminSettingRepository;
+
     public AuthSessionService() {
         this(null, null, null, null);
     }
@@ -63,6 +69,15 @@ public class AuthSessionService {
 
     @Value("${crm.security.master-admin-key:appzys-master-admin-key-minimum-32-chars}")
     private String masterAdminKey;
+
+    @Value("${crm.security.shared-username:appzys}")
+    private String sharedUsername = "appzys";
+
+    @Value("${crm.ai.shared-key:appzys-crm-ai-key-2026}")
+    private String sharedAiKey = "appzys-crm-ai-key-2026";
+
+    @Value("${crm.ai.shared-key-crud-enabled:true}")
+    private boolean sharedAiKeyCrudEnabled = true;
 
     @Value("${crm.security.token-validity-hours:720}") // Retained for compatibility
     private int tokenValidityHours;
@@ -252,6 +267,7 @@ public class AuthSessionService {
 
         // Initialize 4 team member records and initial invites if database has none
         initializeMemberInvitesIfEmpty();
+        ensureAdminPasswordInitialized();
         log.info("AuthSessionService initialized successfully. Mode: {}", isProduction ? "PRODUCTION" : "LOCAL_DEV");
     }
 
@@ -1095,5 +1111,425 @@ public class AuthSessionService {
             clean = clean.substring(0, clean.indexOf(':'));
         }
         return clean;
+    }
+
+    // =========================================================================
+    // SHARED USERNAME + UNIQUE PER-MEMBER PASSWORD LOGIN
+    // =========================================================================
+
+    private static final String ADMIN_PASSWORD_KEY = "ADMIN_PASSWORD_HASH";
+    private static final String SHARED_AI_KEY_SETTING = "SHARED_AI_KEY";
+
+    /**
+     * Seeds the initial BCrypt-hashed admin password in crm_admin_settings if not already stored.
+     */
+    @Transactional
+    public synchronized void ensureAdminPasswordInitialized() {
+        if (adminSettingRepository == null) return;
+        try {
+            if (!adminSettingRepository.existsById(ADMIN_PASSWORD_KEY)) {
+                String initial = (masterAdminKey != null && !masterAdminKey.isBlank())
+                        ? masterAdminKey.trim()
+                        : "admin123";
+                adminSettingRepository.save(AdminSetting.builder()
+                        .settingKey(ADMIN_PASSWORD_KEY)
+                        .settingValue(passwordEncoder.encode(initial))
+                        .build());
+                log.info("Seeded initial admin password hash in crm_admin_settings.");
+            }
+        } catch (Exception e) {
+            log.warn("Unable to initialize admin password setting: {}", e.getMessage());
+        }
+    }
+
+    /**
+     * Authenticates a team member using the shared username and their unique password.
+     * Issues a permanent DB-backed session token that is immediately invalidated if the member is deactivated.
+     */
+    @Transactional
+    public ExchangeResult loginWithPassword(AuthLoginRequest request, HttpServletRequest httpRequest) {
+        String clientIp = extractClientIp(httpRequest);
+        String rateKey = "login:" + clientIp;
+        RateLimitTracker tracker = rateLimitMap.computeIfAbsent(rateKey, k -> new RateLimitTracker());
+
+        if (tracker.isLocked()) {
+            long retryAfter = tracker.getRemainingLockoutSeconds();
+            return new ExchangeResult(false, true, retryAfter,
+                    InviteExchangeResponse.builder()
+                            .authenticated(false)
+                            .message("Too many failed login attempts. Try again in " + retryAfter + " seconds.")
+                            .build());
+        }
+
+        String inputUser = request.getUsername() != null ? request.getUsername().trim() : "";
+        String inputPass = request.getPassword() != null ? request.getPassword() : "";
+        String expectedUser = sharedUsername != null && !sharedUsername.isBlank() ? sharedUsername.trim() : "appzys";
+
+        if (!expectedUser.equalsIgnoreCase(inputUser) || inputPass.isEmpty()) {
+            tracker.recordFailure(maxLoginAttempts, lockoutMinutes);
+            return new ExchangeResult(false, false, 0,
+                    InviteExchangeResponse.builder()
+                            .authenticated(false)
+                            .message("Invalid username or password.")
+                            .build());
+        }
+
+        List<Employee> employees = employeeRepository != null
+                ? employeeRepository.findAllByOrderByMemberIdAsc()
+                : Collections.emptyList();
+
+        Employee matched = null;
+        for (Employee emp : employees) {
+            if (emp.hasPassword() && passwordEncoder.matches(inputPass, emp.getPasswordHash())) {
+                matched = emp;
+                break;
+            }
+        }
+
+        if (matched == null) {
+            tracker.recordFailure(maxLoginAttempts, lockoutMinutes);
+            return new ExchangeResult(false, false, 0,
+                    InviteExchangeResponse.builder()
+                            .authenticated(false)
+                            .message("Invalid username or password.")
+                            .build());
+        }
+
+        if (!matched.isActive()) {
+            return new ExchangeResult(false, false, 0,
+                    InviteExchangeResponse.builder()
+                            .authenticated(false)
+                            .message("Your account has been deactivated by the administrator.")
+                            .build());
+        }
+
+        tracker.reset();
+
+        String sessionId = UUID.randomUUID().toString();
+        String userAgent = httpRequest.getHeader("User-Agent");
+        String deviceName = parseDeviceName(userAgent);
+
+        MemberSession session = MemberSession.builder()
+                .sessionId(sessionId)
+                .memberId(matched.getMemberId())
+                .memberName(matched.getMemberName())
+                .deviceName(deviceName)
+                .isPermanent(true)
+                .expiresAt(null)
+                .isRevoked(false)
+                .userAgent(userAgent != null && userAgent.length() > 250 ? userAgent.substring(0, 250) : userAgent)
+                .ipAddress(clientIp)
+                .build();
+        memberSessionRepository.save(session);
+
+        sessionCache.put(sessionId, new CachedSession(
+                sessionId,
+                matched.getMemberId(),
+                matched.getMemberName(),
+                true,
+                0L,
+                false,
+                System.currentTimeMillis()
+        ));
+
+        String payload = sessionId + ":0";
+        String payloadBase64 = Base64.getUrlEncoder().withoutPadding().encodeToString(payload.getBytes(StandardCharsets.UTF_8));
+        String signatureBase64 = Base64.getUrlEncoder().withoutPadding().encodeToString(
+                computeHmacSha256(payloadBase64.getBytes(StandardCharsets.UTF_8))
+        );
+        String token = payloadBase64 + "." + signatureBase64;
+
+        log.info("Team member logged in: {} ({}) from {}", matched.getMemberName(), matched.getMemberId(), deviceName);
+        return new ExchangeResult(true, false, 0,
+                InviteExchangeResponse.builder()
+                        .authenticated(true)
+                        .token(token)
+                        .memberId(matched.getMemberId())
+                        .memberName(matched.getMemberName())
+                        .expiresInSeconds(0L)
+                        .message("Login successful.")
+                        .build());
+    }
+
+    /**
+     * Logs out the current browser session by revoking its DB session record.
+     */
+    @Transactional
+    public void logoutSession(String token) {
+        if (token == null || token.isBlank()) return;
+        try {
+            String payloadBase64 = token.split("\\.")[0];
+            String payload = new String(Base64.getUrlDecoder().decode(payloadBase64), StandardCharsets.UTF_8);
+            String sessionId = payload.split(":")[0];
+            sessionCache.remove(sessionId);
+            if (memberSessionRepository != null) {
+                memberSessionRepository.findById(sessionId).ifPresent(s -> {
+                    s.setIsRevoked(true);
+                    s.setRevokedAt(LocalDateTime.now());
+                    memberSessionRepository.save(s);
+                });
+            }
+        } catch (Exception ignored) {}
+    }
+
+    // =========================================================================
+    // ADMIN PASSWORD AUTHENTICATION (SESSION-ONLY, DB-STORED, CHANGEABLE)
+    // =========================================================================
+
+    private String getCurrentAdminPasswordHash() {
+        if (adminSettingRepository != null) {
+            Optional<AdminSetting> setting = adminSettingRepository.findById(ADMIN_PASSWORD_KEY);
+            if (setting.isPresent() && !setting.get().getSettingValue().isBlank()) {
+                return setting.get().getSettingValue();
+            }
+        }
+        return null;
+    }
+
+    private boolean matchesAdminPassword(String candidate) {
+        if (candidate == null || candidate.isBlank()) return false;
+        String dbHash = getCurrentAdminPasswordHash();
+        if (dbHash != null) {
+            return passwordEncoder.matches(candidate, dbHash);
+        }
+        return masterAdminKey != null && constantTimeEquals(masterAdminKey.trim(), candidate.trim());
+    }
+
+    public record AdminLoginResult(boolean success, boolean rateLimited, long retryAfterSeconds, String token, String message) {}
+
+    /**
+     * Verifies the admin password and issues a signed admin session token tied to the current password hash version.
+     */
+    public AdminLoginResult loginAdmin(String password, HttpServletRequest httpRequest) {
+        String clientIp = extractClientIp(httpRequest);
+        String rateKey = "admin:" + clientIp;
+        RateLimitTracker tracker = rateLimitMap.computeIfAbsent(rateKey, k -> new RateLimitTracker());
+
+        if (tracker.isLocked()) {
+            long retryAfter = tracker.getRemainingLockoutSeconds();
+            return new AdminLoginResult(false, true, retryAfter, null,
+                    "Too many failed admin attempts. Try again in " + retryAfter + " seconds.");
+        }
+
+        if (!matchesAdminPassword(password)) {
+            tracker.recordFailure(maxLoginAttempts, lockoutMinutes);
+            return new AdminLoginResult(false, false, 0, null, "Invalid admin password.");
+        }
+
+        tracker.reset();
+        String version = sha256(Optional.ofNullable(getCurrentAdminPasswordHash()).orElse(masterAdminKey)).substring(0, 12);
+        long expiresAt = System.currentTimeMillis() + (12L * 60L * 60L * 1000L); // 12 hours max
+        String payload = "ADMIN:" + expiresAt + ":" + version;
+        String payloadBase64 = Base64.getUrlEncoder().withoutPadding().encodeToString(payload.getBytes(StandardCharsets.UTF_8));
+        String signatureBase64 = Base64.getUrlEncoder().withoutPadding().encodeToString(
+                computeHmacSha256(payloadBase64.getBytes(StandardCharsets.UTF_8))
+        );
+        return new AdminLoginResult(true, false, 0, payloadBase64 + "." + signatureBase64, "Admin authenticated.");
+    }
+
+    /**
+     * Validates either a signed admin session token or the raw masterAdminKey (for CLI/automation).
+     */
+    public boolean validateAdminToken(String token) {
+        if (token == null || token.isBlank()) return false;
+        if (validateMasterAdminKey(token)) return true;
+
+        try {
+            String[] parts = token.split("\\.");
+            if (parts.length != 2) return false;
+            byte[] expectedSig = computeHmacSha256(parts[0].getBytes(StandardCharsets.UTF_8));
+            byte[] providedSig = Base64.getUrlDecoder().decode(parts[1]);
+            if (!MessageDigest.isEqual(expectedSig, providedSig)) return false;
+
+            String payload = new String(Base64.getUrlDecoder().decode(parts[0]), StandardCharsets.UTF_8);
+            String[] p = payload.split(":");
+            if (p.length != 3 || !"ADMIN".equals(p[0])) return false;
+
+            long expiresAt = Long.parseLong(p[1]);
+            if (System.currentTimeMillis() > expiresAt) return false;
+
+            String expectedVersion = sha256(Optional.ofNullable(getCurrentAdminPasswordHash()).orElse(masterAdminKey)).substring(0, 12);
+            return constantTimeEquals(expectedVersion, p[2]);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * Changes the admin password in crm_admin_settings after verifying the current password.
+     */
+    @Transactional
+    public void changeAdminPassword(String currentPassword, String newPassword) {
+        if (!matchesAdminPassword(currentPassword)) {
+            throw new IllegalArgumentException("Current admin password is incorrect.");
+        }
+        if (newPassword == null || newPassword.trim().length() < 4) {
+            throw new IllegalArgumentException("New admin password must be at least 4 characters.");
+        }
+        adminSettingRepository.save(AdminSetting.builder()
+                .settingKey(ADMIN_PASSWORD_KEY)
+                .settingValue(passwordEncoder.encode(newPassword.trim()))
+                .build());
+    }
+
+    /**
+     * Assigns or updates a unique password for a specific team member.
+     * Rejects duplicates so no two members share the same password under the shared username.
+     */
+    @Transactional
+    public void setMemberPassword(String memberId, String newPassword) {
+        if (newPassword == null || newPassword.trim().length() < 4) {
+            throw new IllegalArgumentException("Member password must be at least 4 characters.");
+        }
+        String cleanPass = newPassword.trim();
+        Employee target = employeeRepository.findById(memberId)
+                .orElseThrow(() -> new IllegalArgumentException("Employee not found: " + memberId));
+
+        for (Employee other : employeeRepository.findAllByOrderByMemberIdAsc()) {
+            if (!other.getMemberId().equals(memberId) && other.hasPassword()
+                    && passwordEncoder.matches(cleanPass, other.getPasswordHash())) {
+                throw new IllegalArgumentException("This password is already used by " + other.getMemberName() + ". Each member must have a unique password.");
+            }
+        }
+
+        target.setPasswordHash(passwordEncoder.encode(cleanPass));
+        employeeRepository.save(target);
+    }
+
+    /**
+     * Updates a team member's display name.
+     */
+    @Transactional
+    public void updateMemberName(String memberId, String memberName) {
+        if (memberName == null || memberName.trim().isBlank()) {
+            throw new IllegalArgumentException("Member name cannot be empty.");
+        }
+        Employee target = employeeRepository.findById(memberId)
+                .orElseThrow(() -> new IllegalArgumentException("Employee not found: " + memberId));
+        target.setMemberName(memberName.trim());
+        employeeRepository.save(target);
+    }
+
+    /**
+     * Creates a new team member with a unique password and ACTIVE status.
+     */
+    @Transactional
+    public Employee createMember(String memberName, String password) {
+        if (memberName == null || memberName.trim().isBlank()) {
+            throw new IllegalArgumentException("Member name cannot be empty.");
+        }
+        if (password == null || password.trim().length() < 4) {
+            throw new IllegalArgumentException("Password must be at least 4 characters.");
+        }
+        String cleanPass = password.trim();
+        List<Employee> all = employeeRepository.findAllByOrderByMemberIdAsc();
+
+        for (Employee existing : all) {
+            if (existing.hasPassword() && passwordEncoder.matches(cleanPass, existing.getPasswordHash())) {
+                throw new IllegalArgumentException("This password is already used by " + existing.getMemberName() + ". Please choose a unique password.");
+            }
+        }
+
+        int maxNum = 0;
+        for (Employee e : all) {
+            String id = e.getMemberId();
+            if (id != null && id.startsWith("emp")) {
+                try {
+                    int n = Integer.parseInt(id.substring(3));
+                    if (n > maxNum) maxNum = n;
+                } catch (NumberFormatException ignored) {}
+            }
+        }
+        String nextId = "emp" + (maxNum + 1);
+
+        Employee created = Employee.builder()
+                .memberId(nextId)
+                .memberName(memberName.trim())
+                .status("ACTIVE")
+                .passwordHash(passwordEncoder.encode(cleanPass))
+                .build();
+        return employeeRepository.save(created);
+    }
+
+    /**
+     * Revokes a single browser/device session immediately without affecting the member's other devices.
+     */
+    @Transactional
+    public boolean revokeSingleSession(String sessionId) {
+        if (sessionId == null || sessionId.isBlank() || memberSessionRepository == null) return false;
+        Optional<MemberSession> opt = memberSessionRepository.findById(sessionId.trim());
+        if (opt.isEmpty()) return false;
+        MemberSession session = opt.get();
+        session.setIsRevoked(true);
+        session.setRevokedAt(LocalDateTime.now());
+        memberSessionRepository.save(session);
+        sessionCache.remove(session.getSessionId());
+        return true;
+    }
+
+    /**
+     * Permanently deletes a team member and invalidates all their sessions and AI tokens.
+     */
+    @Transactional
+    public void deleteMember(String memberId) {
+        Employee target = employeeRepository.findById(memberId)
+                .orElseThrow(() -> new IllegalArgumentException("Member not found: " + memberId));
+
+        if (memberSessionRepository != null) {
+            List<MemberSession> sessions = memberSessionRepository.findByMemberIdOrderByCreatedAtDesc(memberId);
+            for (MemberSession s : sessions) {
+                sessionCache.remove(s.getSessionId());
+            }
+            memberSessionRepository.deleteAll(sessions);
+        }
+
+        revokeAllAiTokensForEmployee(memberId);
+        employeeStatusCache.remove(memberId);
+        employeeRepository.delete(target);
+        log.warn("ADMIN DELETION: Permanently deleted member [{}] ({})", target.getMemberName(), memberId);
+    }
+
+    public String getSharedUsername() {
+        return sharedUsername != null && !sharedUsername.isBlank() ? sharedUsername.trim() : "appzys";
+    }
+
+    // =========================================================================
+    // SHARED AI KEY FOR ANY AI CLIENT (CHATGPT / CLAUDE / GEMINI / ANTIGRAVITY)
+    // =========================================================================
+
+    public String getEffectiveSharedAiKey() {
+        if (adminSettingRepository != null) {
+            Optional<AdminSetting> setting = adminSettingRepository.findById(SHARED_AI_KEY_SETTING);
+            if (setting.isPresent() && !setting.get().getSettingValue().isBlank()) {
+                return setting.get().getSettingValue().trim();
+            }
+        }
+        return sharedAiKey != null ? sharedAiKey.trim() : "";
+    }
+
+    @Transactional
+    public String updateSharedAiKey(String newKey) {
+        if (newKey == null || newKey.trim().length() < 8) {
+            throw new IllegalArgumentException("Shared AI key must be at least 8 characters.");
+        }
+        String trimmed = newKey.trim();
+        adminSettingRepository.save(AdminSetting.builder()
+                .settingKey(SHARED_AI_KEY_SETTING)
+                .settingValue(trimmed)
+                .build());
+        return trimmed;
+    }
+
+    public boolean validateSharedAiKey(String token) {
+        if (token == null || token.isBlank()) return false;
+        String effective = getEffectiveSharedAiKey();
+        if (!effective.isEmpty() && constantTimeEquals(effective, token.trim())) {
+            return true;
+        }
+        return false;
+    }
+
+    public boolean isSharedAiKeyCrudEnabled() {
+        return sharedAiKeyCrudEnabled;
     }
 }

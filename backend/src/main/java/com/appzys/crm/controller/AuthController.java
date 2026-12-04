@@ -1,5 +1,6 @@
 package com.appzys.crm.controller;
 
+import com.appzys.crm.dto.AuthLoginRequest;
 import com.appzys.crm.dto.InviteExchangeRequest;
 import com.appzys.crm.dto.InviteExchangeResponse;
 import com.appzys.crm.service.AuthSessionService;
@@ -21,6 +22,35 @@ import java.util.Map;
 public class AuthController {
 
     private final AuthSessionService authSessionService;
+
+    @PostMapping("/login")
+    public ResponseEntity<InviteExchangeResponse> login(
+            @Valid @RequestBody AuthLoginRequest request,
+            HttpServletRequest httpRequest
+    ) {
+        AuthSessionService.ExchangeResult result = authSessionService.loginWithPassword(request, httpRequest);
+
+        if (result.rateLimited()) {
+            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                    .header(HttpHeaders.RETRY_AFTER, String.valueOf(result.retryAfterSeconds()))
+                    .body(result.response());
+        }
+
+        if (result.success()) {
+            return ResponseEntity.ok(result.response());
+        }
+        return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(result.response());
+    }
+
+    @PostMapping("/logout")
+    public ResponseEntity<?> logout(
+            @RequestHeader(value = "Authorization", required = false) String authHeader
+    ) {
+        if (authHeader != null && authHeader.startsWith("Bearer ")) {
+            authSessionService.logoutSession(authHeader.substring(7).trim());
+        }
+        return ResponseEntity.ok(Map.of("authenticated", false, "message", "Logged out."));
+    }
 
     @PostMapping("/exchange")
     public ResponseEntity<InviteExchangeResponse> exchange(

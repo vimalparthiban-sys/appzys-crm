@@ -19,6 +19,12 @@ public interface ActivityRepository extends JpaRepository<Activity, Long> {
 
     List<Activity> findByOrderByEventTimestampDesc(Pageable pageable);
 
+    List<Activity> findByEventTimestampBetweenOrderByEventTimestampDesc(LocalDateTime start, LocalDateTime end);
+
+    List<Activity> findByMemberIdAndEventTimestampBetweenOrderByEventTimestampDesc(String memberId, LocalDateTime start, LocalDateTime end);
+
+    List<Activity> findByMemberIdOrderByEventTimestampDesc(String memberId, Pageable pageable);
+
     @Query("SELECT a.activityType, COUNT(a) FROM Activity a GROUP BY a.activityType")
     List<Object[]> countActivitiesByType();
 

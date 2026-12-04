@@ -1,9 +1,10 @@
 import React, { useState, useEffect } from 'react';
+import { Link } from 'react-router-dom';
 import { Target, Lock, User, Eye, EyeOff, ShieldCheck, AlertCircle, Loader2, Clock } from 'lucide-react';
 import { CRM_API } from '../services/api';
 
 export default function LoginModal({ onLoginSuccess }) {
-  const [username, setUsername] = useState('admin');
+  const [username, setUsername] = useState('appzys');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [rememberDevice, setRememberDevice] = useState(true);
@@ -80,7 +81,7 @@ export default function LoginModal({ onLoginSuccess }) {
             <h2 className="text-xl font-bold tracking-tight text-white">APPZYS CRM</h2>
             <div className="flex items-center gap-1.5 mt-1 text-xs text-purple-200">
               <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Production Single-User Security</span>
+              <span>Team Workspace Login</span>
             </div>
           </div>
         </div>
@@ -89,7 +90,7 @@ export default function LoginModal({ onLoginSuccess }) {
         <form onSubmit={handleSubmit} className="p-6 sm:p-8 space-y-4">
           <div className="text-center mb-2">
             <p className="text-xs text-gray-500">
-              Enter authorized administrator credentials to manage leads and client acquisition.
+              Sign in with the team username and your assigned password. This browser stays signed in until deactivated.
             </p>
           </div>
 
@@ -171,7 +172,7 @@ export default function LoginModal({ onLoginSuccess }) {
               <span className="font-medium">Remember this device</span>
             </label>
             <span className="text-[11px] text-gray-400 font-normal">
-              {rememberDevice ? '14-day token' : '24-hour session'}
+              Permanent browser login
             </span>
           </div>
 
@@ -196,10 +197,11 @@ export default function LoginModal({ onLoginSuccess }) {
           </div>
 
           {/* Footer Note */}
-          <div className="pt-2 text-center">
-            <p className="text-[11px] text-gray-400">
-              Protected by Fail-Closed Server Authentication & IP Rate Limiting
-            </p>
+          <div className="pt-2 flex items-center justify-between text-[11px] text-gray-400">
+            <span>Authorized Team Access Only</span>
+            <Link to="/admin" className="text-crm-primary hover:underline font-semibold">
+              Admin Portal →
+            </Link>
           </div>
         </form>
       </div>

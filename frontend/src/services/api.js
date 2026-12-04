@@ -95,7 +95,27 @@ export const CRM_CACHE = {
 };
 
 export const CRM_API = {
-  // One-time invite code + 6-digit PIN device activation
+  // Shared username + unique per-member password login (permanent browser session)
+  login: async ({ username, password, rememberDevice = true }) => {
+    const res = await api.post('/auth/login', { username, password, rememberDevice });
+    if (res.data?.token) {
+      setAuthToken(res.data.token, res.data.memberName || 'Team Member', res.data.memberId || '');
+    }
+    return res.data;
+  },
+
+  logout: async () => {
+    try {
+      await api.post('/auth/logout');
+    } catch {
+      // ignore network error on logout
+    } finally {
+      clearAuthToken();
+      CRM_CACHE.clear();
+    }
+  },
+
+  // One-time invite code + 6-digit PIN device activation (legacy compatibility)
   exchangeInvite: async ({ inviteCode, pin }) => {
     const res = await api.post('/auth/exchange', { inviteCode, pin });
     if (res.data?.token) {
@@ -271,9 +291,95 @@ const adminAxios = axios.create({
 });
 
 export const ADMIN_API = {
-  listEmployees: async (masterAdminKey) => {
+  login: async (password) => {
+    const res = await adminAxios.post('/admin/login', { password });
+    return res.data;
+  },
+
+  changePassword: async (adminToken, currentPassword, newPassword) => {
+    const res = await adminAxios.post('/admin/change-password', { currentPassword, newPassword }, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    return res.data;
+  },
+
+  listEmployees: async (adminToken) => {
     const res = await adminAxios.get('/admin/employees', {
-      headers: { Authorization: `Bearer ${masterAdminKey}` },
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    return res.data;
+  },
+
+  createEmployee: async (adminToken, memberName, password) => {
+    const res = await adminAxios.post('/admin/employees', { memberName, password }, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    return res.data;
+  },
+
+  deleteEmployee: async (adminToken, memberId) => {
+    const res = await adminAxios.delete(`/admin/employees/${memberId}`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    return res.data;
+  },
+
+  revokeSingleSession: async (adminToken, sessionId) => {
+    const res = await adminAxios.delete(`/admin/sessions/${sessionId}`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    return res.data;
+  },
+
+  setEmployeePassword: async (adminToken, memberId, password) => {
+    const res = await adminAxios.put(`/admin/employees/${memberId}/password`, { password }, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    return res.data;
+  },
+
+  updateEmployeeName: async (adminToken, memberId, memberName) => {
+    const res = await adminAxios.put(`/admin/employees/${memberId}/name`, { memberName }, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    return res.data;
+  },
+
+  revokeEmployee: async (adminToken, memberId) => {
+    const res = await adminAxios.post(`/admin/employees/${memberId}/revoke`, {}, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    return res.data;
+  },
+
+  restoreEmployee: async (adminToken, memberId) => {
+    const res = await adminAxios.post(`/admin/employees/${memberId}/restore`, {}, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    return res.data;
+  },
+
+  getDailyActivities: async (adminToken, date = '', memberId = '') => {
+    const params = {};
+    if (date) params.date = date;
+    if (memberId) params.memberId = memberId;
+    const res = await adminAxios.get('/admin/daily-activities', {
+      params,
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    return res.data;
+  },
+
+  getSharedAiKey: async (adminToken) => {
+    const res = await adminAxios.get('/admin/shared-ai-key', {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    return res.data;
+  },
+
+  updateSharedAiKey: async (adminToken, sharedAiKey) => {
+    const res = await adminAxios.put('/admin/shared-ai-key', { sharedAiKey }, {
+      headers: { Authorization: `Bearer ${adminToken}` },
     });
     return res.data;
   },

@@ -1,5 +1,6 @@
 package com.appzys.crm.model;
 
+import com.appzys.crm.config.CrmUserContext;
 import com.fasterxml.jackson.annotation.JsonBackReference;
 import jakarta.persistence.*;
 import lombok.*;
@@ -52,7 +53,22 @@ public class Activity {
     @Builder.Default
     private Boolean isAutomatic = false;
 
+    @Column(name = "member_id", length = 32)
+    private String memberId;
+
+    @Column(name = "member_name", length = 64)
+    private String memberName;
+
     @CreationTimestamp
     @Column(name = "created_at", updatable = false)
     private LocalDateTime createdAt;
+
+    @PrePersist
+    protected void assignActorIfMissing() {
+        CrmUserContext.UserInfo actor = CrmUserContext.get();
+        if (actor != null) {
+            if (this.memberId == null) this.memberId = actor.memberId();
+            if (this.memberName == null) this.memberName = actor.memberName();
+        }
+    }
 }

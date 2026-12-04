@@ -4,7 +4,8 @@ import Sidebar from './components/Sidebar';
 import Header from './components/Header';
 import BottomNav from './components/BottomNav';
 import AddLeadModal from './components/AddLeadModal';
-import DeviceActivationModal, { AccessRestrictedScreen } from './components/DeviceActivationModal';
+import DeviceActivationModal from './components/DeviceActivationModal';
+import LoginModal from './components/LoginModal';
 
 // Pages
 import Dashboard from './pages/Dashboard';
@@ -13,7 +14,7 @@ import CompanyDetailPage from './pages/CompanyDetailPage';
 import FollowUpsPage from './pages/FollowUpsPage';
 import ReportsPage from './pages/ReportsPage';
 import SettingsPage from './pages/SettingsPage';
-import AdminAiIntegrationsPage from './pages/AdminAiIntegrationsPage';
+import AdminPortalPage from './pages/AdminPortalPage';
 import EmployeeAiIntegrationPage from './pages/EmployeeAiIntegrationPage';
 
 import { CRM_API, CRM_CACHE, getAuthToken } from './services/api';
@@ -111,9 +112,9 @@ export default function App() {
     loadDashboardData();
   };
 
-  // Master-admin AI integration portal uses its own in-memory Master Admin Key gate
-  if (location.pathname === '/admin/ai-integrations') {
-    return <AdminAiIntegrationsPage />;
+  // Admin portal uses its own session-only password gate (asked every visit)
+  if (location.pathname === '/admin' || location.pathname === '/admin/ai-integrations') {
+    return <AdminPortalPage />;
   }
 
   if (!isAuthenticated) {
@@ -125,7 +126,7 @@ export default function App() {
             onActivationSuccess={handleActivationSuccess}
           />
         ) : (
-          <AccessRestrictedScreen />
+          <LoginModal onLoginSuccess={handleActivationSuccess} />
         )}
       </div>
     );
